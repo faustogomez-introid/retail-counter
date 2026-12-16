@@ -1,0 +1,6 @@
+{
+    "clangd.path": "/usr/bin/clangd",
+    "clangd.arguments": [
+        "--background-index"
+    ]
+}
