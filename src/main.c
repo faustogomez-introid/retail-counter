@@ -1,105 +1,137 @@
-/*
- * retail-counter - step 0: hello world.
- * Open a saved H.264 video, hardware-decode it, and display it.
- *
- * Pipeline: filesrc ! h264parse ! nvv4l2decoder ! nvvideoconvert ! sink
- * (inference, tracker, probe and counting get added in later steps)
- */
-#include <gst/gst.h>
-#include <glib.h>
-#include <stdio.h>
+#include "gst/gstbin.h"
+#include "gst/gstbus.h"
+#include "gst/gstcaps.h"
+#include "gst/gstelement.h"
+#include "gst/gstelementfactory.h"
+#include "gst/gstmessage.h"
+#include "gst/gstobject.h"
+#include "gst/gstpad.h"
+#include "gst/gstpipeline.h"
+#include "gst/gststructure.h"
+#include "gst/gstutils.h"
 #include <cuda_runtime_api.h>
+#include <gst/gst.h>
+#include <gst/rtsp-server/rtsp-server.h>
+#include <string.h>
+#include <unistd.h>
 
-/* quit the main loop on EOS or error */
-static gboolean
-bus_call (GstBus * bus, GstMessage * msg, gpointer data)
-{
-  GMainLoop *loop = (GMainLoop *) data;
-  switch (GST_MESSAGE_TYPE (msg)) {
-    case GST_MESSAGE_EOS:
-      g_print ("End of stream\n");
-      g_main_loop_quit (loop);
-      break;
-    case GST_MESSAGE_ERROR:{
-      GError *error = NULL;
-      gchar *debug = NULL;
-      gst_message_parse_error (msg, &error, &debug);
-      g_printerr ("ERROR from %s: %s\n",
-          GST_OBJECT_NAME (msg->src), error->message);
-      if (debug)
-        g_printerr ("Error details: %s\n", debug);
-      g_free (debug);
-      g_error_free (error);
-      g_main_loop_quit (loop);
-      break;
+static void cb_newpad(GstElement *decodebin, GstPad *decoder_src_pad,
+                      gpointer data) {
+  GstCaps *caps = gst_pad_get_current_caps(decoder_src_pad);
+  const GstStructure *str = gst_caps_get_structure(caps, 0);
+  const gchar *name = gst_structure_get_name(str);
+
+  if (!strncmp(name, "video", 5)) {
+    GstElement *streammux = (GstElement *)data;
+    GstPad *sinkpad = gst_element_get_request_pad(streammux, "sink_0");
+    if (!sinkpad || gst_pad_link(decoder_src_pad, sinkpad) != GST_PAD_LINK_OK) {
+      g_printerr("Failed to link to stream muxer.\n");
     }
-    default:
-      break;
+    if (sinkpad) {
+      gst_object_unref(sinkpad);
+    }
+    gst_caps_unref(caps);
+  }
+}
+
+static gboolean bus_call(GstBus *bus, GstMessage *msg, gpointer data) {
+  GMainLoop *loop = (GMainLoop *)data;
+  switch (GST_MESSAGE_TYPE(msg)) {
+  case GST_MESSAGE_EOS:
+    g_print("End of stream\n");
+    g_main_loop_quit(loop);
+    break;
+  case GST_MESSAGE_ERROR: {
+    gchar *debug = NULL;
+    GError *error = NULL;
+    gst_message_parse_error(msg, &error, &debug);
+    g_printerr("ERROR from element %s: %s\n", GST_OBJECT_NAME(msg->src),
+               error->message);
+    if (debug)
+      g_printerr("Error details: %s\n", debug);
+    g_free(debug);
+    g_error_free(error);
+    g_main_loop_quit(loop);
+    break;
+  }
+  default:
+    break;
   }
   return TRUE;
 }
 
-int
-main (int argc, char *argv[])
-{
-  GMainLoop *loop = NULL;
-  GstElement *pipeline = NULL, *source = NULL, *parser = NULL,
-      *decoder = NULL, *nvvidconv = NULL, *sink = NULL;
-  GstBus *bus = NULL;
-  guint bus_watch_id;
+int main(int argc, char *argv[]) {
+  if (argc < 2) {
+    g_printerr("Usage: %s <URI or file path>\n", argv[0]);
+    return -1;
+  }
+
+  gchar *uri = NULL;
+  if (gst_uri_is_valid(argv[1])) {
+    uri = g_strdup(argv[1]);
+  } else {
+    uri = gst_filename_to_uri(argv[1], NULL);
+  }
+
+  if (!uri) {
+    g_printerr("Invalid URI or file path: %s\n", argv[1]);
+    return -1;
+  }
+
   int current_device = -1;
+  cudaGetDevice(&current_device);
   struct cudaDeviceProp prop;
+  cudaGetDeviceProperties(&prop, current_device);
 
-  if (argc != 2) {
-    g_printerr ("Usage: %s <h264-file>\n", argv[0]);
+  gst_init(&argc, &argv);
+  GMainLoop *loop = g_main_loop_new(NULL, FALSE);
+
+  GstElement *pipeline = gst_pipeline_new("pipeline");
+  GstElement *source =
+      gst_element_factory_make("uridecodebin", "uri-decode-bin");
+  GstElement *streammux =
+      gst_element_factory_make("nvstreammux", "stream-muxer");
+  GstElement *nvvidconv =
+      gst_element_factory_make("nvvideoconvert", "nvvideo-converter");
+  GstElement *sink = NULL;
+
+  if (prop.integrated) {
+    sink = gst_element_factory_make("nv3dsink", "nvvideo-renderer");
+  } else {
+    sink = gst_element_factory_make("nveglglessink", "nvvideo-renderer");
+  }
+
+  if (!pipeline || !source || !streammux || !nvvidconv || !sink) {
+    g_printerr("One element could not be created. Exiting.\n");
     return -1;
   }
 
-  gst_init (&argc, &argv);
-  loop = g_main_loop_new (NULL, FALSE);
+  g_object_set(G_OBJECT(source), "uri", uri, NULL);
+  g_object_set(G_OBJECT(streammux), "batch-size", 1, "width", 640, "height",
+               480, "batched-push-timeout", 40000, "live-source", 1, NULL);
 
-  /* which GPU kind is this? Integrated (Jetson) vs discrete (x86 + dGPU) */
-  cudaGetDevice (&current_device);
-  cudaGetDeviceProperties (&prop, current_device);
+  g_signal_connect(G_OBJECT(source), "pad-added", G_CALLBACK(cb_newpad),
+                   streammux);
 
-  /* create elements */
-  pipeline  = gst_pipeline_new ("retail-counter-pipeline");
-  source    = gst_element_factory_make ("filesrc", "file-source");
-  parser    = gst_element_factory_make ("h264parse", "h264-parser");
-  decoder   = gst_element_factory_make ("nvv4l2decoder", "nvv4l2-decoder");
-  nvvidconv = gst_element_factory_make ("nvvideoconvert", "nv-videoconvert");
-  sink      = gst_element_factory_make (prop.integrated ? "nv3dsink" : "nveglglessink",
-                                        "display-sink");
+  GstBus *bus = gst_pipeline_get_bus(GST_PIPELINE(pipeline));
+  guint bus_watch_id = gst_bus_add_watch(bus, bus_call, loop);
+  gst_object_unref(bus);
 
-  if (!pipeline || !source || !parser || !decoder || !nvvidconv || !sink) {
-    g_printerr ("One element could not be created. Exiting.\n");
+  gst_bin_add_many(GST_BIN(pipeline), source, streammux, nvvidconv, sink, NULL);
+
+  if (!gst_element_link_many(streammux, nvvidconv, sink, NULL)) {
+    g_printerr("Elements could not be linked. Exiting.\n");
     return -1;
   }
 
-  /* point the source at the file named on the command line */
-  g_object_set (G_OBJECT (source), "location", argv[1], NULL);
+  g_print("Playing URI: %s\n", argv[1]);
+  gst_element_set_state(pipeline, GST_STATE_PLAYING);
+  g_main_loop_run(loop);
 
-  /* put everything in the pipeline and link it in order */
-  gst_bin_add_many (GST_BIN (pipeline),
-      source, parser, decoder, nvvidconv, sink, NULL);
+  gst_element_set_state(pipeline, GST_STATE_NULL);
+  gst_object_unref(GST_OBJECT(pipeline));
+  g_source_remove(bus_watch_id);
+  g_main_loop_unref(loop);
 
-  if (!gst_element_link_many (source, parser, decoder, nvvidconv, sink, NULL)) {
-    g_printerr ("Elements could not be linked. Exiting.\n");
-    return -1;
-  }
-
-  /* watch the bus for EOS/error */
-  bus = gst_pipeline_get_bus (GST_PIPELINE (pipeline));
-  bus_watch_id = gst_bus_add_watch (bus, bus_call, loop);
-  gst_object_unref (bus);
-
-  g_print ("Playing %s\n", argv[1]);
-  gst_element_set_state (pipeline, GST_STATE_PLAYING);
-  g_main_loop_run (loop);
-
-  gst_element_set_state (pipeline, GST_STATE_NULL);
-  g_source_remove (bus_watch_id);
-  gst_object_unref (GST_OBJECT (pipeline));
-  g_main_loop_unref (loop);
   return 0;
 }

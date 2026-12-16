@@ -5,7 +5,7 @@ NVDS_INCLUDES := $(NVDS_INSTALL)/sources/includes
 NVDS_LIB := $(NVDS_INSTALL)/lib
 CUDA := /usr/local/cuda-11.4
 
-CFLAGS := -DPLATFORM_TEGRA
+CFLAGS := -DPLATFORM_TEGRA -Wno-deprecated-declarations
 CFLAGS += -I$(NVDS_INCLUDES)
 CFLAGS += -I$(CUDA)/include
 CFLAGS += $(shell pkg-config --cflags gstreamer-1.0)
