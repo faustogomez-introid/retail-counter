@@ -1,0 +1,13 @@
+# build artifacts
+*.o
+retail-counter
+compile_commands.json
+
+# TensorRT engine plans (large, device-specific - regenerate on each machine)
+*.engine
+engines/
+
+# editor + language server caches
+*.swp
+.*.swp
+.clangd/
