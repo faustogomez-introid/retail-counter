@@ -19,10 +19,10 @@ the assigned task list.
 | 0 | File in, video out (`uridecodebin → nvstreammux → sink`) | — | done |
 | 1 | **Inference + OSD** with PeopleNet | `deepstream-test1` + "engines, config, NvInfer… PeopleNet" | done |
 | 2 | Probe: count people per frame | `deepstream-test1` | done (people + faces, by `unique_component_id`) |
-| 3 | Tracker (`nvtracker`), then a secondary model | `deepstream-test2` | **next** |
+| 3 | Tracker (`nvtracker`), then a secondary model | `deepstream-test2` | done (NvDCF_perf, 640×384, unique people) |
 | 4 | JPEG snapshots of detected objects | `deepstream-image-meta-test` | |
 | 5 | Zones (ROIs) + custom metadata (time in zone) | `deepstream-user-metadata-test` | |
-| 6 | Multiple sources + RTSP input, `nvmultistreamtiler` | `deepstream-test3` | |
+| 6 | Multiple sources + RTSP input, `nvmultistreamtiler` | `deepstream-test3` | **next** (§6) |
 | 7 | RTSP output / save to file in H.265 (optional) | test1–3 variants | |
 | 8 | Graphviz pipeline graphs | `GST_DEBUG_DUMP_DOT_DIR` | |
 | 9 | Raw tensor output + custom parsing | `deepstream-infer-tensor-meta-test` | |
@@ -593,6 +593,161 @@ app prints each new person once with a running total of unique people.
 
 ---
 
-## Next: Stage 6 — two sources + tiler
+## 6. Stage 6 — Two sources + tiler
+
+Run the current pipeline (PeopleNet → tracker → FaceDetect) on **two videos at
+once**, shown side by side in one window, with counts **per source**. This is
+the base of the two-source YoloV5 task; the models are swapped later.
+
+```
+uridecodebin (src 0) ─┐
+                      ├─► nvstreammux ─► PeopleNet ─► nvtracker ─► FaceDetect
+uridecodebin (src 1) ─┘   (batch 2)
+          ─► nvmultistreamtiler ─► nvvideoconvert ─► nvdsosd ─► nv3dsink
+             (1 row × 2 columns)
+```
+
+Test videos (both 768×432, so the muxer stretches neither):
+`media/sample-videos/face-demographics-walking.mp4` and
+`media/sample-videos/people-detection.mp4`.
+
+### 6.1 Concepts
+
+- **Batching.** `nvstreammux` takes one frame from each source and makes a
+  batch of N. Each model runs **once per batch** on the GPU, not once per
+  camera — the reason to use DeepStream for several cameras.
+- **`source_id`.** Frames stay separate inside the batch: each
+  `NvDsFrameMeta` has `source_id` (0, 1, …) = the muxer pad (`sink_0`,
+  `sink_1`) it came in on. Counts must be kept per source.
+- **Tracker** handles several streams by itself; IDs are tracked per stream.
+- **`nvmultistreamtiler`** composes the N frames of a batch into **one** image
+  (a grid) for display. Everything that needs per-source metadata (probes)
+  goes **before** it. The alternative, `nvstreamdemux`, splits the batch back
+  into N separate streams (one sink per camera); not needed here.
+- **End of stream.** With files of different lengths, the muxer keeps going
+  until **all** sources have ended.
+
+### 6.2 Config changes
+
+**`pgie_peoplenet.txt`** — the primary now gets batches of 2:
+
+```ini
+# must match nvstreammux batch-size
+batch-size=2
+model-engine-file=../models/peoplenet/resnet34_peoplenet_int8.onnx_b2_gpu0_int8.engine
+```
+
+The engine name changes (`_b2_`), so a new engine is built on the first run
+(or by hand: §3.5's `trtexec` command with `2x3x544x960` in the three
+`--*Shapes` and `_b2_` in `--saveEngine`). If the ONNX turns out to have a
+fixed batch of 1 and the build fails, keep `batch-size=1` in the config:
+`nvinfer` then runs the model twice per batch — slower, but correct.
+
+**`sgie_facenet.txt`** — no change (`batch-size=16` already holds the person
+crops of both frames).
+
+**Tracker** — no change.
+
+### 6.3 Test from the command line
+
+```bash
+export DISPLAY=:1 XAUTHORITY=/run/user/1000/gdm/Xauthority
+cd ~/code/retail-counter
+V=$PWD/media/sample-videos
+gst-launch-1.0 \
+  uridecodebin uri=file://$V/face-demographics-walking.mp4 ! m.sink_0 \
+  uridecodebin uri=file://$V/people-detection.mp4 ! m.sink_1 \
+  nvstreammux name=m batch-size=2 width=768 height=432 ! \
+  nvinfer config-file-path=config/pgie_peoplenet.txt ! \
+  nvtracker ll-lib-file=/opt/nvidia/deepstream/deepstream/lib/libnvds_nvmultiobjecttracker.so \
+            ll-config-file=config/tracker/config_tracker_NvDCF_perf.yml tracker-width=640 tracker-height=384 ! \
+  nvinfer config-file-path=config/sgie_facenet.txt ! \
+  nvmultistreamtiler rows=1 columns=2 width=1536 height=432 ! \
+  nvvideoconvert ! nvdsosd ! nv3dsink
+```
+
+Expected: both videos side by side, person and face boxes with IDs in each.
+
+### 6.4 Port it to `main.c`
+
+**1. Sources from the command line.** Usage becomes
+`./retail-counter <uri-or-file> [<uri-or-file> ...]`, so `N = argc - 1`.
+Create one `uridecodebin` per argument, each with a unique name
+(`"source-0"`, `"source-1"`, …).
+
+**2. Each source links to its own muxer pad.** `cb_newpad` currently
+hardcodes `"sink_0"`. Store the index on each `uridecodebin` and read it back
+in the callback:
+
+```c
+/* when creating source i */
+g_object_set_data(G_OBJECT(source), "source-index", GUINT_TO_POINTER(i));
+g_signal_connect(source, "pad-added", G_CALLBACK(cb_newpad), streammux);
+
+/* in cb_newpad */
+guint idx = GPOINTER_TO_UINT(g_object_get_data(G_OBJECT(decodebin), "source-index"));
+gchar pad_name[16];
+g_snprintf(pad_name, sizeof(pad_name), "sink_%u", idx);
+GstPad *sinkpad = gst_element_get_request_pad(streammux, pad_name);
+```
+
+(`GUINT_TO_POINTER` is fine here: a source index is small, unlike
+`object_id`.)
+
+**3. Muxer:** `batch-size` = N.
+
+**4. Tiler:** create `nvmultistreamtiler`, place it after the secondary.
+
+```c
+guint rows = (guint)sqrt((double)N);          /* 2 sources -> 1 row */
+guint cols = (N + rows - 1) / rows;           /*            -> 2 columns */
+g_object_set(G_OBJECT(tiler), "rows", rows, "columns", cols,
+             "width", width * cols, "height", height * rows, NULL);
+```
+
+Link: `streammux → pgie → tracker → sgie → tiler → nvvidconv → nvosd → sink`.
+`sqrt` needs `#include <math.h>` and `-lm` in the Makefile's `LIBS`.
+
+**5. Probe:** keep it on the **sgie src pad** (before the tiler). Count per
+`frame_meta->source_id`, with one set of seen IDs per source:
+
+```c
+#define MAX_SOURCES 8
+static GHashTable *seen_people[MAX_SOURCES];  /* in main(): one g_hash_table_new(...) per source */
+
+/* in the frame loop */
+guint src = frame_meta->source_id;
+/* in the object loop, for tracked people */
+GHashTable *seen = seen_people[src];
+if (!g_hash_table_contains(seen, key)) {
+  g_hash_table_add(seen, key);
+  g_print("source %u: new person id=%" G_GUINT64_FORMAT " (total %u)\n",
+          src, obj->object_id, g_hash_table_size(seen));
+}
+```
+
+Check `N <= MAX_SOURCES` in `main()` and exit with a message otherwise.
+
+### 6.5 RTSP input
+
+Nothing extra in the code: `uridecodebin` accepts `rtsp://…` like a file URI.
+For live sources set `nvstreammux` `live-source=1` (and keep `0` when all
+sources are files). Without a camera at hand, the stage is finished with two
+files; RTSP output and recording (stage 7) come later.
+
+**Done when:** `./retail-counter <video1> <video2>` shows both videos side by
+side with boxes and IDs, and prints new people per source with each source's
+own unique total.
+
+### 6.6 What to observe
+
+- **FPS** with 2 sources vs 1 (`batch-size=2` should cost much less than 2×).
+- **IDs** in each half of the window are independent.
+- Run it with 3 or 4 sources (the same videos again) to check the tiler
+  layout and the per-source counts.
+
+---
+
+## Next: Stage 10b — YOLOv5 as the primary
 
 _To be written._
