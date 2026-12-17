@@ -46,9 +46,18 @@ pgie_src_pad_buffer_probe(GstPad *pad, GstPadProbeInfo *info, gpointer data) {
   for (NvDsMetaList *l_frame = batch_meta->frame_meta_list; l_frame != NULL;
        l_frame = l_frame->next) {
     NvDsFrameMeta *frame_meta = (NvDsFrameMeta *)(l_frame->data);
-    guint num_objects = g_list_length(frame_meta->obj_meta_list);
-    g_print("Frame %d: detected %u objects\n", frame_meta->frame_num,
-            num_objects);
+    guint people = 0;
+    guint faces = 0;
+    for (NvDsMetaList *l_obj = frame_meta->obj_meta_list; l_obj != NULL;
+         l_obj = l_obj->next) {
+      NvDsObjectMeta *obj = (NvDsObjectMeta *)l_obj->data;
+      if (obj->unique_component_id == 1)
+        people++;
+      else if (obj->unique_component_id == 2)
+        faces++;
+    }
+    g_print("Frame %u detected %u people and %u faces\n", frame_meta->frame_num,
+            people, faces);
   }
   return GST_PAD_PROBE_OK;
 }
@@ -79,7 +88,39 @@ static gboolean bus_call(GstBus *bus, GstMessage *msg, gpointer data) {
   return TRUE;
 }
 
+static gboolean parse_positive_int(const gchar *str, gint *out_val) {
+  char *endptr = NULL;
+  errno = 0;
+  long val = strtol(str, &endptr, 10);
+
+  if (errno != 0 || endptr == str || *endptr != '\0' || val <= 0 ||
+      val > G_MAXINT) {
+    return FALSE;
+  }
+
+  *out_val = (gint)val;
+  return TRUE;
+}
+
 int main(int argc, char *argv[]) {
+  gint width = 1280;
+  gint height = 720;
+
+  if (argc < 2 || argc == 3 || argc > 4) {
+    g_printerr("Usage: %s <URI or file> [<width> <height>]\n", argv[0]);
+    return -1;
+  }
+
+  if (argc == 4) {
+    if (!parse_positive_int(argv[2], &width) ||
+        !parse_positive_int(argv[3], &height)) {
+      g_printerr("Error: width and height must be positive integers.\n");
+      return -1;
+    }
+  }
+
+  g_print("Using resolution: %dx%d\n", width, height);
+
   if (argc < 2) {
     g_printerr("Usage: %s <URI or file path>\n", argv[0]);
     return -1;
@@ -112,6 +153,9 @@ int main(int argc, char *argv[]) {
       gst_element_factory_make("nvstreammux", "stream-muxer");
   GstElement *pgie =
       gst_element_factory_make("nvinfer", "primary-vninference-engine");
+  GstElement *sgie_face =
+      gst_element_factory_make("nvinfer", "secondary-vninference-engine");
+  GstElement *nvosd = gst_element_factory_make("nvdsosd", "nv-onscreendisplay");
   GstElement *nvvidconv =
       gst_element_factory_make("nvvideoconvert", "nvvideo-converter");
   GstElement *sink = NULL;
@@ -122,7 +166,8 @@ int main(int argc, char *argv[]) {
     sink = gst_element_factory_make("nveglglessink", "nvvideo-renderer");
   }
 
-  if (!pipeline || !source || !streammux || !pgie || !nvvidconv || !sink) {
+  if (!pipeline || !source || !streammux || !pgie || !sgie_face || !nvvidconv ||
+      !nvosd || !sink) {
     g_printerr("One element could not be created. Exiting.\n");
     return -1;
   }
@@ -132,6 +177,8 @@ int main(int argc, char *argv[]) {
                780, "batched-push-timeout", 40000, "live-source", 0, NULL);
   g_object_set(G_OBJECT(pgie), "config-file-path", "config/pgie_peoplenet.txt",
                NULL);
+  g_object_set(G_OBJECT(sgie_face), "config-file-path",
+               "config/sgie_facenet.txt", NULL);
   g_signal_connect(G_OBJECT(source), "pad-added", G_CALLBACK(cb_newpad),
                    streammux);
 
@@ -139,20 +186,21 @@ int main(int argc, char *argv[]) {
   guint bus_watch_id = gst_bus_add_watch(bus, bus_call, loop);
   gst_object_unref(bus);
 
-  gst_bin_add_many(GST_BIN(pipeline), source, streammux, pgie, nvvidconv, sink,
-                   NULL);
+  gst_bin_add_many(GST_BIN(pipeline), source, streammux, pgie, sgie_face,
+                   nvvidconv, nvosd, sink, NULL);
 
-  if (!gst_element_link_many(streammux, pgie, nvvidconv, sink, NULL)) {
+  if (!gst_element_link_many(streammux, pgie, sgie_face, nvvidconv, nvosd, sink,
+                             NULL)) {
     g_printerr("Elements could not be linked. Exiting.\n");
     return -1;
   }
 
   g_print("Playing URI: %s\n", argv[1]);
   gst_element_set_state(pipeline, GST_STATE_PLAYING);
-  GstPad *pgie_src_pad = gst_element_get_static_pad(pgie, "src");
-  gst_pad_add_probe(pgie_src_pad, GST_PAD_PROBE_TYPE_BUFFER,
+  GstPad *inf_pad = gst_element_get_static_pad(sgie_face, "src");
+  gst_pad_add_probe(inf_pad, GST_PAD_PROBE_TYPE_BUFFER,
                     pgie_src_pad_buffer_probe, NULL, NULL);
-  gst_object_unref(pgie_src_pad);
+  gst_object_unref(inf_pad);
   g_main_loop_run(loop);
 
   gst_element_set_state(pipeline, GST_STATE_NULL);

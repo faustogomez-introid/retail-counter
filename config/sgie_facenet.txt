@@ -1,0 +1,54 @@
+[property]
+gpu-id=0
+
+# --- preprocessing ---
+# 1/255
+net-scale-factor=0.0039215697906911373
+# 0 = RGB
+model-color-format=0
+infer-dims=3;416;736
+# person crops are tall, the network input is wide: scale without
+# stretching the face, pad the rest
+maintain-aspect-ratio=1
+symmetric-padding=1
+
+# --- model files ---
+tlt-encoded-model=../models/facenet/model.etlt
+tlt-model-key=nvidia_tlt
+uff-input-blob-name=input_1
+labelfile-path=../models/facenet/labels.txt
+model-engine-file=../models/facenet/model.etlt_b16_gpu0_fp16.engine
+
+# --- how to run it ---
+# up to 16 person crops per batch
+batch-size=16
+# 2 = FP16
+network-mode=2
+# 0 = detector
+network-type=0
+num-detected-classes=1
+
+# --- secondary mode ---
+# 2 = run on objects (crops), not on the full frame
+process-mode=2
+# this nvinfer's ID; faces in the metadata carry unique_component_id=2
+gie-unique-id=2
+# only on objects produced by the PGIE (gie-unique-id=1) ...
+operate-on-gie-id=1
+# ... of class 0 = person
+operate-on-class-ids=0
+# skip people too small to contain a usable face
+input-object-min-width=40
+input-object-min-height=80
+
+# --- output parsing (DetectNet_v2, same as PeopleNet) ---
+output-blob-names=output_cov/Sigmoid;output_bbox/BiasAdd
+# 2 = NMS
+cluster-mode=2
+
+[class-attrs-all]
+pre-cluster-threshold=0.3
+nms-iou-threshold=0.4
+# at most a couple of faces per person crop
+topk=2
+

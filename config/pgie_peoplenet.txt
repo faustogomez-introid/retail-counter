@@ -8,6 +8,7 @@ model-color-format=0
 # C;H;W of the network input
 infer-dims=3;544;960
 maintain-aspect-ratio=0
+filter-out-class-ids=1;2
 
 # --- model files ---
 onnx-file=../models/peoplenet/resnet34_peoplenet_int8.onnx
