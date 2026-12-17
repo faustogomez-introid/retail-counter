@@ -19,17 +19,23 @@
 #include <string.h>
 #include <unistd.h>
 
-static GHashTable *seen_people;
+#define MAX_SOURCES 4
+
+static GHashTable *seen_people[MAX_SOURCES];
 
 static void cb_newpad(GstElement *decodebin, GstPad *decoder_src_pad,
                       gpointer data) {
   GstCaps *caps = gst_pad_get_current_caps(decoder_src_pad);
   const GstStructure *str = gst_caps_get_structure(caps, 0);
-  const gchar *name = gst_structure_get_name(str);
+  const gchar *struct_name = gst_structure_get_name(str);
 
-  if (!strncmp(name, "video", 5)) {
+  if (!strncmp(struct_name, "video", 5)) {
     GstElement *streammux = (GstElement *)data;
-    GstPad *sinkpad = gst_element_get_request_pad(streammux, "sink_0");
+    guint idx = GPOINTER_TO_UINT(
+        g_object_get_data(G_OBJECT(decodebin), "source-index"));
+    gchar pad_name[32];
+    g_snprintf(pad_name, sizeof(pad_name), "sink_%u", idx);
+    GstPad *sinkpad = gst_element_get_request_pad(streammux, pad_name);
     if (!sinkpad || gst_pad_link(decoder_src_pad, sinkpad) != GST_PAD_LINK_OK) {
       g_printerr("Failed to link to stream muxer.\n");
     }
@@ -48,16 +54,17 @@ pgie_src_pad_buffer_probe(GstPad *pad, GstPadProbeInfo *info, gpointer data) {
   for (NvDsMetaList *l_frame = batch_meta->frame_meta_list; l_frame != NULL;
        l_frame = l_frame->next) {
     NvDsFrameMeta *frame_meta = (NvDsFrameMeta *)(l_frame->data);
+    guint src = frame_meta->source_id;
     for (NvDsMetaList *l_obj = frame_meta->obj_meta_list; l_obj != NULL;
          l_obj = l_obj->next) {
       NvDsObjectMeta *obj = (NvDsObjectMeta *)l_obj->data;
       if (obj->unique_component_id == 1 &&
           obj->object_id != UNTRACKED_OBJECT_ID) {
         gpointer key = GSIZE_TO_POINTER(obj->object_id);
-        if (!g_hash_table_contains(seen_people, key)) {
-          g_hash_table_add(seen_people, key);
-          g_print("new person id=%" G_GUINT64_FORMAT " (total %u)\n",
-                  obj->object_id, g_hash_table_size(seen_people));
+        if (!g_hash_table_contains(seen_people[src], key)) {
+          g_hash_table_add(seen_people[src], key);
+          g_print("source %u new person id=%" G_GUINT64_FORMAT " (total %u)\n",
+                  src, obj->object_id, g_hash_table_size(seen_people[src]));
         }
       }
     }
@@ -91,57 +98,40 @@ static gboolean bus_call(GstBus *bus, GstMessage *msg, gpointer data) {
   return TRUE;
 }
 
-static gboolean parse_positive_int(const gchar *str, gint *out_val) {
-  char *endptr = NULL;
-  errno = 0;
-  long val = strtol(str, &endptr, 10);
-
-  if (errno != 0 || endptr == str || *endptr != '\0' || val <= 0 ||
-      val > G_MAXINT) {
-    return FALSE;
-  }
-
-  *out_val = (gint)val;
-  return TRUE;
-}
+/* Resolution of the batched frames: nvstreammux scales every source to this
+ * size (see docs/LEARNING_PLAN.md, section 6). */
+#define MUXER_WIDTH 1280
+#define MUXER_HEIGHT 720
 
 int main(int argc, char *argv[]) {
-  gint width = 1280;
-  gint height = 720;
-
-  if (argc < 2 || argc == 3 || argc > 4) {
-    g_printerr("Usage: %s <URI or file> [<width> <height>]\n", argv[0]);
+  /* ---- arguments: 1 to MAX_SOURCES videos (file paths or URIs) ---- */
+  if (argc < 2 || argc - 1 > MAX_SOURCES) {
+    g_printerr(
+        "Usage: %s <URI or file> [<URI or file> ...]  (1 to %d sources)\n",
+        argv[0], MAX_SOURCES);
     return -1;
   }
+  guint num_sources = (guint)(argc - 1);
 
-  if (argc == 4) {
-    if (!parse_positive_int(argv[2], &width) ||
-        !parse_positive_int(argv[3], &height)) {
-      g_printerr("Error: width and height must be positive integers.\n");
+  /* uris[i] = source i as a URI (file paths are converted to file:// URIs) */
+  gchar *uris[MAX_SOURCES] = {NULL};
+  for (guint i = 0; i < num_sources; i++) {
+    const gchar *arg = argv[i + 1];
+    uris[i] =
+        gst_uri_is_valid(arg) ? g_strdup(arg) : gst_filename_to_uri(arg, NULL);
+    if (!uris[i]) {
+      g_printerr("Invalid URI or file path: %s\n", arg);
+      for (guint j = 0; j < i; j++)
+        g_free(uris[j]);
       return -1;
     }
   }
 
-  g_print("Using resolution: %dx%d\n", width, height);
-
-  if (argc < 2) {
-    g_printerr("Usage: %s <URI or file path>\n", argv[0]);
-    return -1;
+  for (guint i = 0; i < num_sources; i++) {
+    seen_people[i] = g_hash_table_new(g_direct_hash, g_direct_equal);
+    g_print("Source %u: %s\n", i, uris[i]);
   }
-
-  seen_people = g_hash_table_new(g_direct_hash, g_direct_equal);
-
-  gchar *uri = NULL;
-  if (gst_uri_is_valid(argv[1])) {
-    uri = g_strdup(argv[1]);
-  } else {
-    uri = gst_filename_to_uri(argv[1], NULL);
-  }
-
-  if (!uri) {
-    g_printerr("Invalid URI or file path: %s\n", argv[1]);
-    return -1;
-  }
+  g_print("Muxer resolution: %dx%d\n", MUXER_WIDTH, MUXER_HEIGHT);
 
   int current_device = -1;
   cudaGetDevice(&current_device);
@@ -152,8 +142,6 @@ int main(int argc, char *argv[]) {
   GMainLoop *loop = g_main_loop_new(NULL, FALSE);
 
   GstElement *pipeline = gst_pipeline_new("pipeline");
-  GstElement *source =
-      gst_element_factory_make("uridecodebin", "uri-decode-bin");
   GstElement *streammux =
       gst_element_factory_make("nvstreammux", "stream-muxer");
   GstElement *pgie_people =
@@ -161,6 +149,7 @@ int main(int argc, char *argv[]) {
   GstElement *tracker = gst_element_factory_make("nvtracker", "tracker");
   GstElement *sgie_face =
       gst_element_factory_make("nvinfer", "secondary-vninference-engine");
+  GstElement *tiler = gst_element_factory_make("nvmultistreamtiler", "nvtiler");
   GstElement *nvosd = gst_element_factory_make("nvdsosd", "nv-onscreendisplay");
   GstElement *nvvidconv =
       gst_element_factory_make("nvvideoconvert", "nvvideo-converter");
@@ -172,19 +161,29 @@ int main(int argc, char *argv[]) {
     sink = gst_element_factory_make("nveglglessink", "nvvideo-renderer");
   }
 
-  if (!pipeline || !source || !streammux || !pgie_people || !tracker ||
-      !sgie_face || !nvvidconv || !nvosd || !sink) {
+  if (!pipeline || !streammux || !pgie_people || !tracker || !sgie_face ||
+      !tiler || !nvvidconv || !nvosd || !sink) {
     g_printerr("One element could not be created. Exiting.\n");
     return -1;
   }
 
-  g_object_set(G_OBJECT(source), "uri", uri, NULL);
+  for (guint i = 0; i < num_sources; i++) {
+    gchar name[32];
+    g_snprintf(name, sizeof(name), "source-%u", i);
+    GstElement *src = gst_element_factory_make("uridecodebin", name);
+    g_object_set(G_OBJECT(src), "uri", uris[i], NULL);
+    g_object_set_data(G_OBJECT(src), "source-index", GUINT_TO_POINTER(i));
+    g_signal_connect(G_OBJECT(src), "pad-added", G_CALLBACK(cb_newpad),
+                     streammux);
+    gst_bin_add(GST_BIN(pipeline), src);
+  }
 
-  g_object_set(G_OBJECT(streammux), "batch-size", 1, "width", width, "height",
-               height, "batched-push-timeout", 40000, "live-source", 0, NULL);
+  g_object_set(G_OBJECT(streammux), "batch-size", num_sources, "width",
+               MUXER_WIDTH, "height", MUXER_HEIGHT, "batched-push-timeout",
+               40000, "live-source", 0, NULL);
 
   g_object_set(G_OBJECT(pgie_people), "config-file-path",
-               "config/pgie_peoplenet.txt", NULL);
+               "config/pgie_peoplenet_b4.txt", NULL);
 
   g_object_set(
       G_OBJECT(tracker), "ll-lib-file",
@@ -196,17 +195,20 @@ int main(int argc, char *argv[]) {
   g_object_set(G_OBJECT(sgie_face), "config-file-path",
                "config/sgie_facenet.txt", NULL);
 
-  g_signal_connect(G_OBJECT(source), "pad-added", G_CALLBACK(cb_newpad),
-                   streammux);
+  /* grid for up to 4 sources: 1 -> 1x1, 2 -> 1x2, 3-4 -> 2x2 */
+  guint tiler_columns = (num_sources == 1) ? 1 : 2;
+  guint tiler_rows = (num_sources + tiler_columns - 1) / tiler_columns;
+  g_object_set(G_OBJECT(tiler), "rows", tiler_rows, "columns", tiler_columns,
+               "width", 1280, "height", 720, NULL);
 
   GstBus *bus = gst_pipeline_get_bus(GST_PIPELINE(pipeline));
   guint bus_watch_id = gst_bus_add_watch(bus, bus_call, loop);
   gst_object_unref(bus);
 
-  gst_bin_add_many(GST_BIN(pipeline), source, streammux, pgie_people, tracker,
-                   sgie_face, nvvidconv, nvosd, sink, NULL);
+  gst_bin_add_many(GST_BIN(pipeline), streammux, pgie_people, tracker,
+                   sgie_face, tiler, nvvidconv, nvosd, sink, NULL);
 
-  if (!gst_element_link_many(streammux, pgie_people, tracker, sgie_face,
+  if (!gst_element_link_many(streammux, pgie_people, tracker, sgie_face, tiler,
                              nvvidconv, nvosd, sink, NULL)) {
     g_printerr("Elements could not be linked. Exiting.\n");
     return -1;
@@ -224,6 +226,11 @@ int main(int argc, char *argv[]) {
   gst_object_unref(GST_OBJECT(pipeline));
   g_source_remove(bus_watch_id);
   g_main_loop_unref(loop);
+
+  for (guint i = 0; i < num_sources; i++) {
+    g_hash_table_destroy(seen_people[i]);
+    g_free(uris[i]);
+  }
 
   return 0;
 }
