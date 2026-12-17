@@ -11,11 +11,10 @@ TensorRT 8.5.2 · CUDA 11.4
 
 ## 1. Order of work
 
-The assigned task list follows the DeepStream sample apps (test1 → test2 →
-test3 → metadata samples → custom models). Each stage below is first run as the
-stock sample, then rebuilt inside `retail-counter`.
+Stages of `retail-counter`, in build order. The third column links each one to
+the assigned task list.
 
-| # | Stage | Matching sample / task | Status |
+| # | Stage | Task list item | Status |
 |---|---|---|---|
 | 0 | File in, video out (`uridecodebin → nvstreammux → sink`) | — | done |
 | 1 | **Inference + OSD** with PeopleNet | `deepstream-test1` + "engines, config, NvInfer… PeopleNet" | done |
@@ -42,9 +41,6 @@ stock sample, then rebuilt inside `retail-counter`.
 - **PeopleNet from the start**, not the sample's `Primary_Detector` (resnet10:
   car / bicycle / person / roadsign), which is weak on people indoors. The task
   list moves to PeopleNet anyway, so the config is written once.
-  Still run stock `deepstream-test1` once, as a known-good baseline.
-- **Run each stock sample first** (~30 min each) before porting it: a working
-  reference makes your own version much easier to debug.
 
 ### The two-source task: YoloV5 → FaceDetect → FacialLandmarks → Tracker
 
@@ -74,11 +70,11 @@ Build it one part at a time, testing after each:
 3. Replace PeopleNet with YoloV5 (DeepStream-Yolo).
 4. FacialLandmarks, after `deepstream-infer-tensor-meta-test` (stage 9).
 
-### What the metadata samples are for
+### Metadata features (from the task list)
 
 All three are about getting your own data into or out of DeepStream's metadata.
 
-| Sample | Teaches | Use in this project | When |
+| Task list item | Feature | Use in this project | When |
 |---|---|---|---|
 | `deepstream-user-metadata-test` | Attaching your own data (`NvDsUserMeta`) to a frame or object, with copy/release functions, and reading it downstream | Carry "person 17 has been in the checkout zone for 42 s" through the pipeline | Once zones exist (stage 5) |
 | `deepstream-image-meta-test` | GPU JPEG encoding of frames / object crops (`nvds_obj_enc_*`) attached as metadata | Snapshot of each person on entry; visual check of boxes | Right after the tracker (stage 4) |
@@ -479,49 +475,14 @@ depends on it:
 - **one snapshot per person** (stage 4), not one per frame
 - secondaries can work on people that already have an identity
 
-Pipeline (tracker **between primary and secondary**, as in `deepstream-test2`):
+Pipeline (tracker **between primary and secondary**):
 
 ```
 uridecodebin → nvstreammux → nvinfer (PeopleNet) → nvtracker → nvinfer (FaceDetect)
              → nvvideoconvert → nvdsosd → nv3dsink
 ```
 
-### 5.1 Run stock `deepstream-test2` first
-
-Primary detector + tracker + 3 secondary classifiers (car color / make /
-type). `/opt/nvidia/...` is owned by root, so build a copy:
-
-```bash
-mkdir -p ~/code/ds-samples && cd ~/code/ds-samples
-cp -r /opt/nvidia/deepstream/deepstream/sources/apps/sample_apps/deepstream-test2 .
-cd deepstream-test2
-make CUDA_VER=11.4
-```
-
-The copy breaks relative paths in its configs (they assumed the original
-location). Fix them before running:
-
-- `dstest2_tracker_config.txt`: set
-  `ll-config-file=/opt/nvidia/deepstream/deepstream/samples/configs/deepstream-app/config_tracker_NvDCF_perf.yml`
-- `dstest2_pgie_config.txt`, `dstest2_sgie{1,2,3}_config.txt`: replace
-  `../../../../samples/` with `/opt/nvidia/deepstream/deepstream/samples/`
-  (`sed -i 's#\.\./\.\./\.\./\.\./samples/#/opt/nvidia/deepstream/deepstream/samples/#' *.txt`)
-
-The engines the sample builds are written next to the models in `/opt`,
-which needs root; if it fails with a permission error, run it once with
-`sudo` so the engines get created.
-
-```bash
-export DISPLAY=:1 XAUTHORITY=/run/user/1000/gdm/Xauthority
-./deepstream-test2-app /opt/nvidia/deepstream/deepstream/samples/streams/sample_720p.h264
-```
-
-Look for: each car/person keeps its **ID number** on screen while it moves;
-secondaries' labels (color, make) next to cars. Read
-`deepstream_test2_app.c`: how it creates `nvtracker` and reads the
-`[tracker]` group of its config into element properties.
-
-### 5.2 Choose an algorithm
+### 5.1 Choose an algorithm
 
 One library (`/opt/nvidia/deepstream/deepstream/lib/libnvds_nvmultiobjecttracker.so`),
 the algorithm is chosen by its YAML config. Installed in
@@ -531,7 +492,7 @@ the algorithm is chosen by its YAML config. Installed in
 |---|---|---|---|
 | `config_tracker_IOU.yml` | Box overlap with the previous frame | Lowest | Loses / swaps IDs when people cross or the detector misses a frame |
 | `config_tracker_NvSORT.yml` | Overlap + motion prediction (Kalman filter) | Low | Good baseline; relies on good detections |
-| `config_tracker_NvDCF_perf.yml` | + **visual appearance** (correlation filter) | Medium | Handles short occlusions and missed detections; what `deepstream-test2` uses. **Start here.** |
+| `config_tracker_NvDCF_perf.yml` | + **visual appearance** (correlation filter) | Medium | Handles short occlusions and missed detections. **Start here.** |
 | `config_tracker_NvDCF_accuracy.yml` | Same, more features | Higher | Crowded scenes |
 | `config_tracker_NvDCF_max_perf.yml` | Same, fewer features | Lower | When GPU is tight |
 | `config_tracker_NvDeepSORT.yml` | + re-identification network | Highest | Needs a ReID model; the most robust to long occlusions |
@@ -552,7 +513,7 @@ Worth reading in it (YAML, so `#` comments are fine here):
 | `TargetManagement.maxShadowTrackingAge` | Frames an object is kept alive without detections (occlusions) before its ID is dropped |
 | `TargetManagement.earlyTerminationAge` | Drop a new track quickly if it is not confirmed |
 
-### 5.3 `nvtracker` properties
+### 5.2 `nvtracker` properties
 
 Unlike `nvinfer`, `nvtracker` is configured with **element properties**; the
 YAML only holds the algorithm's parameters.
@@ -565,7 +526,7 @@ YAML only holds the algorithm's parameters.
 | `gpu-id` | `0` | |
 | `display-tracking-id` | `TRUE` (default) | `nvdsosd` shows the ID next to each box |
 
-### 5.4 Test from the command line
+### 5.3 Test from the command line
 
 ```bash
 export DISPLAY=:1 XAUTHORITY=/run/user/1000/gdm/Xauthority
@@ -583,7 +544,7 @@ gst-launch-1.0 \
 Expected: each person's label shows a number that stays the same while they
 walk. Try `config_tracker_IOU.yml` too and compare when people cross.
 
-### 5.5 Port it to `main.c`
+### 5.4 Port it to `main.c`
 
 1. Create `nvtracker` (`"tracker"`), set the four properties above.
 2. Add it to the bin; link `streammux → pgie → tracker → sgie_face →
@@ -617,7 +578,7 @@ if (obj->unique_component_id == 1 && obj->class_id == 0 &&
 **Done when:** IDs show on screen and stay stable while people walk, and the
 app prints each new person once with a running total of unique people.
 
-### 5.6 What to observe
+### 5.5 What to observe
 
 - **ID switches:** two people crossing swap numbers → try NvDCF_accuracy, or
   raise `maxShadowTrackingAge`.
@@ -628,6 +589,6 @@ app prints each new person once with a running total of unique people.
 
 ---
 
-## Next: Stage 6 — two sources + tiler (`deepstream-test3`)
+## Next: Stage 6 — two sources + tiler
 
 _To be written._
