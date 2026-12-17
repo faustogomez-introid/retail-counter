@@ -497,12 +497,16 @@ the algorithm is chosen by its YAML config. Installed in
 | `config_tracker_NvDCF_max_perf.yml` | Same, fewer features | Lower | When GPU is tight |
 | `config_tracker_NvDeepSORT.yml` | + re-identification network | Highest | Needs a ReID model; the most robust to long occlusions |
 
-Copy the chosen one into the project so it can be tuned and versioned:
+All six are copied into the project (`config/tracker/`), so the project does
+not depend on the DeepStream sample folder and they can be tuned and versioned.
+Use `config/tracker/config_tracker_NvDCF_perf.yml` to start.
 
-```bash
-cd ~/code/retail-counter
-cp /opt/nvidia/deepstream/deepstream/samples/configs/deepstream-app/config_tracker_NvDCF_perf.yml config/tracker_nvdcf.yml
-```
+> `config_tracker_NvDCF_accuracy.yml` and `config_tracker_NvDeepSORT.yml` use a
+> **ReID network** (`mars-small128.uff`) at
+> `/opt/nvidia/deepstream/deepstream/samples/models/Tracker/`, which is **not
+> installed** on this Jetson. They fail until that model is downloaded into the
+> project (e.g. `models/tracker/`) and their `uffFile` / `modelEngineFile` paths
+> point there. IOU, NvSORT, NvDCF_perf and NvDCF_max_perf need no model.
 
 Worth reading in it (YAML, so `#` comments are fine here):
 
@@ -521,7 +525,7 @@ YAML only holds the algorithm's parameters.
 | Property | Value | Meaning |
 |---|---|---|
 | `ll-lib-file` | `/opt/nvidia/deepstream/deepstream/lib/libnvds_nvmultiobjecttracker.so` | The tracker implementation ("low-level library") |
-| `ll-config-file` | `config/tracker_nvdcf.yml` | Algorithm + parameters (relative to the current directory) |
+| `ll-config-file` | `config/tracker/config_tracker_NvDCF_perf.yml` | Algorithm + parameters (relative to the current directory) |
 | `tracker-width` / `tracker-height` | `640` / `384` | Resolution the tracker works at (visual features for NvDCF). Multiples of 32; lower = faster |
 | `gpu-id` | `0` | |
 | `display-tracking-id` | `TRUE` (default) | `nvdsosd` shows the ID next to each box |
@@ -536,13 +540,13 @@ gst-launch-1.0 \
   nvstreammux name=m batch-size=1 width=768 height=432 ! \
   nvinfer config-file-path=config/pgie_peoplenet.txt ! \
   nvtracker ll-lib-file=/opt/nvidia/deepstream/deepstream/lib/libnvds_nvmultiobjecttracker.so \
-            ll-config-file=config/tracker_nvdcf.yml tracker-width=640 tracker-height=384 ! \
+            ll-config-file=config/tracker/config_tracker_NvDCF_perf.yml tracker-width=640 tracker-height=384 ! \
   nvinfer config-file-path=config/sgie_facenet.txt ! \
   nvvideoconvert ! nvdsosd ! nv3dsink
 ```
 
 Expected: each person's label shows a number that stays the same while they
-walk. Try `config_tracker_IOU.yml` too and compare when people cross.
+walk. Try `config/tracker/config_tracker_IOU.yml` too and compare when people cross.
 
 ### 5.4 Port it to `main.c`
 
