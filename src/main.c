@@ -19,6 +19,8 @@
 #include <string.h>
 #include <unistd.h>
 
+static GHashTable *seen_people;
+
 static void cb_newpad(GstElement *decodebin, GstPad *decoder_src_pad,
                       gpointer data) {
   GstCaps *caps = gst_pad_get_current_caps(decoder_src_pad);
@@ -46,18 +48,19 @@ pgie_src_pad_buffer_probe(GstPad *pad, GstPadProbeInfo *info, gpointer data) {
   for (NvDsMetaList *l_frame = batch_meta->frame_meta_list; l_frame != NULL;
        l_frame = l_frame->next) {
     NvDsFrameMeta *frame_meta = (NvDsFrameMeta *)(l_frame->data);
-    guint people = 0;
-    guint faces = 0;
     for (NvDsMetaList *l_obj = frame_meta->obj_meta_list; l_obj != NULL;
          l_obj = l_obj->next) {
       NvDsObjectMeta *obj = (NvDsObjectMeta *)l_obj->data;
-      if (obj->unique_component_id == 1)
-        people++;
-      else if (obj->unique_component_id == 2)
-        faces++;
+      if (obj->unique_component_id == 1 &&
+          obj->object_id != UNTRACKED_OBJECT_ID) {
+        gpointer key = GSIZE_TO_POINTER(obj->object_id);
+        if (!g_hash_table_contains(seen_people, key)) {
+          g_hash_table_add(seen_people, key);
+          g_print("new person id=%" G_GUINT64_FORMAT " (total %u)\n",
+                  obj->object_id, g_hash_table_size(seen_people));
+        }
+      }
     }
-    g_print("Frame %u detected %u people and %u faces\n", frame_meta->frame_num,
-            people, faces);
   }
   return GST_PAD_PROBE_OK;
 }
@@ -126,6 +129,8 @@ int main(int argc, char *argv[]) {
     return -1;
   }
 
+  seen_people = g_hash_table_new(g_direct_hash, g_direct_equal);
+
   gchar *uri = NULL;
   if (gst_uri_is_valid(argv[1])) {
     uri = g_strdup(argv[1]);
@@ -151,8 +156,9 @@ int main(int argc, char *argv[]) {
       gst_element_factory_make("uridecodebin", "uri-decode-bin");
   GstElement *streammux =
       gst_element_factory_make("nvstreammux", "stream-muxer");
-  GstElement *pgie =
+  GstElement *pgie_people =
       gst_element_factory_make("nvinfer", "primary-vninference-engine");
+  GstElement *tracker = gst_element_factory_make("nvtracker", "tracker");
   GstElement *sgie_face =
       gst_element_factory_make("nvinfer", "secondary-vninference-engine");
   GstElement *nvosd = gst_element_factory_make("nvdsosd", "nv-onscreendisplay");
@@ -166,19 +172,30 @@ int main(int argc, char *argv[]) {
     sink = gst_element_factory_make("nveglglessink", "nvvideo-renderer");
   }
 
-  if (!pipeline || !source || !streammux || !pgie || !sgie_face || !nvvidconv ||
-      !nvosd || !sink) {
+  if (!pipeline || !source || !streammux || !pgie_people || !tracker ||
+      !sgie_face || !nvvidconv || !nvosd || !sink) {
     g_printerr("One element could not be created. Exiting.\n");
     return -1;
   }
 
   g_object_set(G_OBJECT(source), "uri", uri, NULL);
-  g_object_set(G_OBJECT(streammux), "batch-size", 1, "width", 1280, "height",
-               780, "batched-push-timeout", 40000, "live-source", 0, NULL);
-  g_object_set(G_OBJECT(pgie), "config-file-path", "config/pgie_peoplenet.txt",
-               NULL);
+
+  g_object_set(G_OBJECT(streammux), "batch-size", 1, "width", width, "height",
+               height, "batched-push-timeout", 40000, "live-source", 0, NULL);
+
+  g_object_set(G_OBJECT(pgie_people), "config-file-path",
+               "config/pgie_peoplenet.txt", NULL);
+
+  g_object_set(
+      G_OBJECT(tracker), "ll-lib-file",
+      "/opt/nvidia/deepstream/deepstream/lib/libnvds_nvmultiobjecttracker.so",
+      "ll-config-file", "config/tracker/congif_tracker_NvDFC_perf.yaml)",
+      "tracker-width", width, "tracker-height", height, "gpu-id", 0,
+      "display-tracking-id", TRUE, NULL);
+
   g_object_set(G_OBJECT(sgie_face), "config-file-path",
                "config/sgie_facenet.txt", NULL);
+
   g_signal_connect(G_OBJECT(source), "pad-added", G_CALLBACK(cb_newpad),
                    streammux);
 
@@ -186,11 +203,11 @@ int main(int argc, char *argv[]) {
   guint bus_watch_id = gst_bus_add_watch(bus, bus_call, loop);
   gst_object_unref(bus);
 
-  gst_bin_add_many(GST_BIN(pipeline), source, streammux, pgie, sgie_face,
-                   nvvidconv, nvosd, sink, NULL);
+  gst_bin_add_many(GST_BIN(pipeline), source, streammux, pgie_people, tracker,
+                   sgie_face, nvvidconv, nvosd, sink, NULL);
 
-  if (!gst_element_link_many(streammux, pgie, sgie_face, nvvidconv, nvosd, sink,
-                             NULL)) {
+  if (!gst_element_link_many(streammux, pgie_people, tracker, sgie_face,
+                             nvvidconv, nvosd, sink, NULL)) {
     g_printerr("Elements could not be linked. Exiting.\n");
     return -1;
   }
