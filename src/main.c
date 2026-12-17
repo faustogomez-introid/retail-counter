@@ -1,4 +1,5 @@
 #include "gst/gstbin.h"
+#include "gst/gstbuffer.h"
 #include "gst/gstbus.h"
 #include "gst/gstcaps.h"
 #include "gst/gstelement.h"
@@ -9,6 +10,9 @@
 #include "gst/gstpipeline.h"
 #include "gst/gststructure.h"
 #include "gst/gstutils.h"
+#include "gstnvdsmeta.h"
+#include "nvds_roi_meta.h"
+#include "nvdsmeta.h"
 #include <cuda_runtime_api.h>
 #include <gst/gst.h>
 #include <gst/rtsp-server/rtsp-server.h>
@@ -32,6 +36,21 @@ static void cb_newpad(GstElement *decodebin, GstPad *decoder_src_pad,
     }
     gst_caps_unref(caps);
   }
+}
+
+static GstPadProbeReturn
+pgie_src_pad_buffer_probe(GstPad *pad, GstPadProbeInfo *info, gpointer data) {
+  GstBuffer *buf = (GstBuffer *)info->data;
+  NvDsBatchMeta *batch_meta = gst_buffer_get_nvds_batch_meta(buf);
+
+  for (NvDsMetaList *l_frame = batch_meta->frame_meta_list; l_frame != NULL;
+       l_frame = l_frame->next) {
+    NvDsFrameMeta *frame_meta = (NvDsFrameMeta *)(l_frame->data);
+    guint num_objects = g_list_length(frame_meta->obj_meta_list);
+    g_print("Frame %d: detected %u objects\n", frame_meta->frame_num,
+            num_objects);
+  }
+  return GST_PAD_PROBE_OK;
 }
 
 static gboolean bus_call(GstBus *bus, GstMessage *msg, gpointer data) {
@@ -91,6 +110,8 @@ int main(int argc, char *argv[]) {
       gst_element_factory_make("uridecodebin", "uri-decode-bin");
   GstElement *streammux =
       gst_element_factory_make("nvstreammux", "stream-muxer");
+  GstElement *pgie =
+      gst_element_factory_make("nvinfer", "primary-vninference-engine");
   GstElement *nvvidconv =
       gst_element_factory_make("nvvideoconvert", "nvvideo-converter");
   GstElement *sink = NULL;
@@ -101,15 +122,16 @@ int main(int argc, char *argv[]) {
     sink = gst_element_factory_make("nveglglessink", "nvvideo-renderer");
   }
 
-  if (!pipeline || !source || !streammux || !nvvidconv || !sink) {
+  if (!pipeline || !source || !streammux || !pgie || !nvvidconv || !sink) {
     g_printerr("One element could not be created. Exiting.\n");
     return -1;
   }
 
   g_object_set(G_OBJECT(source), "uri", uri, NULL);
-  g_object_set(G_OBJECT(streammux), "batch-size", 1, "width", 640, "height",
-               480, "batched-push-timeout", 40000, "live-source", 1, NULL);
-
+  g_object_set(G_OBJECT(streammux), "batch-size", 1, "width", 1280, "height",
+               780, "batched-push-timeout", 40000, "live-source", 0, NULL);
+  g_object_set(G_OBJECT(pgie), "config-file-path", "config/pgie_peoplenet.txt",
+               NULL);
   g_signal_connect(G_OBJECT(source), "pad-added", G_CALLBACK(cb_newpad),
                    streammux);
 
@@ -117,15 +139,20 @@ int main(int argc, char *argv[]) {
   guint bus_watch_id = gst_bus_add_watch(bus, bus_call, loop);
   gst_object_unref(bus);
 
-  gst_bin_add_many(GST_BIN(pipeline), source, streammux, nvvidconv, sink, NULL);
+  gst_bin_add_many(GST_BIN(pipeline), source, streammux, pgie, nvvidconv, sink,
+                   NULL);
 
-  if (!gst_element_link_many(streammux, nvvidconv, sink, NULL)) {
+  if (!gst_element_link_many(streammux, pgie, nvvidconv, sink, NULL)) {
     g_printerr("Elements could not be linked. Exiting.\n");
     return -1;
   }
 
   g_print("Playing URI: %s\n", argv[1]);
   gst_element_set_state(pipeline, GST_STATE_PLAYING);
+  GstPad *pgie_src_pad = gst_element_get_static_pad(pgie, "src");
+  gst_pad_add_probe(pgie_src_pad, GST_PAD_PROBE_TYPE_BUFFER,
+                    pgie_src_pad_buffer_probe, NULL, NULL);
+  gst_object_unref(pgie_src_pad);
   g_main_loop_run(loop);
 
   gst_element_set_state(pipeline, GST_STATE_NULL);
