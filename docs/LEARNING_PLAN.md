@@ -18,7 +18,7 @@ stock sample, then rebuilt inside `retail-counter`.
 | # | Stage | Matching sample / task | Status |
 |---|---|---|---|
 | 0 | File in, video out (`uridecodebin → nvstreammux → sink`) | — | done |
-| 1 | **Inference + OSD** with PeopleNet | `deepstream-test1` + "engines, config, NvInfer… PeopleNet" | **next** |
+| 1 | **Inference + OSD** with PeopleNet | `deepstream-test1` + "engines, config, NvInfer… PeopleNet" | in progress (nvinfer + probe done, `nvdsosd` missing) |
 | 2 | Probe: count people per frame | `deepstream-test1` | |
 | 3 | Tracker (`nvtracker`), then a secondary model | `deepstream-test2` | |
 | 4 | JPEG snapshots of detected objects | `deepstream-image-meta-test` | |
@@ -27,7 +27,7 @@ stock sample, then rebuilt inside `retail-counter`.
 | 7 | RTSP output / save to file in H.265 (optional) | test1–3 variants | |
 | 8 | Graphviz pipeline graphs | `GST_DEBUG_DUMP_DOT_DIR` | |
 | 9 | Raw tensor output + custom parsing | `deepstream-infer-tensor-meta-test` | |
-| 10 | PeopleNet → FaceDetect; YoloV5 → FaceDetect → FacialLandmarks → Tracker (2 sources) | | |
+| 10 | PeopleNet → FaceDetect (§4, moved up); YoloV5 → FaceDetect → FacialLandmarks → Tracker (2 sources) | "Programación de pipeline… PeopleNet->FaceDetect" | **next** (PeopleNet → FaceDetect) |
 | 11 | OpenCV plugin, ONet (MTCNN) as secondary | `deepstream-opencv-test` | |
 | 12 | Pose estimation (ResNet18 / DenseNet) | `deepstream_pose_estimation` | |
 | 13 | Primary → secondary classifier on a fixed ROI | | |
@@ -59,20 +59,32 @@ All three are about getting your own data into or out of DeepStream's metadata.
 
 ## 2. Test footage
 
-For now: `media/sample_720p.h264` (a street: people and cars — PeopleNet
-should box the people and ignore the cars).
+| File | Use |
+|---|---|
+| `media/sample_720p.h264` | Street, people + cars, 1280×720. PeopleNet should box people and ignore cars. Committed. |
+| `media/sample-videos/face-demographics-walking.mp4` | **Current demo.** People walking towards the camera with visible faces, 768×432, 12 fps, 61 s. Used for PeopleNet → FaceDetect (§4). |
+| `media/sample-videos/*.mp4` | Rest of Intel's set: `store-aisle-detection`, `people-detection`, `one-by-one-person-detection`, `worker-zone-detection`, `classroom`, … |
 
-DeepStream also ships `sample_office.mp4` and `sample_cam6.mp4` in
-`/opt/nvidia/deepstream/deepstream/samples/streams/` (not yet reviewed).
-`uridecodebin` reads `.mp4`/`.mov` directly, no conversion needed.
+`media/sample-videos/` is a shallow clone of
+<https://github.com/intel-iot-devkit/sample-videos> (CC-BY 4.0, credit Intel
+if redistributed). It is in `.gitignore`; to recreate it:
 
-Real store footage, to get later:
+```bash
+cd ~/code/retail-counter/media
+git clone --depth 1 https://github.com/intel-iot-devkit/sample-videos.git
+```
+
+Checked and **not useful**: DeepStream's own `sample_cam6.mp4` and
+`sample_office.mp4` are fisheye footage (for the dewarper sample);
+`sample_walk.mov` is for pose estimation.
+
+Other sources for real store footage later:
 
 | Source | Notes |
 |---|---|
-| Pexels / Pixabay ("supermarket", "grocery store", "shop cctv", "store entrance") | Free licence, download 720p/1080p |
+| Pexels / Pixabay with `?orientation=landscape` ("supermarket", "grocery store", "store aisle") | Free licence; avoid portrait phone clips |
 | CAVIAR dataset (Edinburgh) | Real shopping-centre corridor CCTV, 384×288, has ground truth |
-| Own phone recording | Hold above head, aim down at an aisle or doorway |
+| Own phone recording | Phone horizontal, held high, aim down at an aisle or doorway |
 
 Look for: a **high camera angled down** (what PeopleNet was trained on), many
 people, people crossing in front of each other (tests the tracker).
@@ -103,13 +115,21 @@ ls   # labels.txt  nvinfer_config.txt  resnet34_peoplenet_int8.onnx  resnet34_pe
 The zip's `nvinfer_config.txt` only has the model-specific values; the rest is
 added here. Paths are **relative to the config file**.
 
+> **GKeyFile rule:** comments must be on their own line. A trailing
+> `value  # comment` is read as part of the value and fails with
+> *"value that cannot be interpreted"*.
+
 ```ini
 [property]
 gpu-id=0
+
 # --- preprocessing (from NVIDIA's nvinfer_config.txt) ---
-net-scale-factor=0.00392156862745098   # 1/255: pixels 0-255 -> 0-1
-model-color-format=0                   # 0 = RGB
-infer-dims=3;544;960                   # C;H;W of the network input
+# 1/255: pixels 0-255 -> 0-1
+net-scale-factor=0.00392156862745098
+# 0 = RGB
+model-color-format=0
+# C;H;W of the network input
+infer-dims=3;544;960
 maintain-aspect-ratio=0
 
 # --- model files ---
@@ -119,22 +139,33 @@ labelfile-path=../models/peoplenet/labels.txt
 model-engine-file=../models/peoplenet/resnet34_peoplenet_int8.onnx_b1_gpu0_int8.engine
 
 # --- how to run it ---
-batch-size=1                # must match nvstreammux batch-size
-network-mode=1              # 0=FP32 1=INT8 2=FP16
-network-type=0              # 0 = detector
+# must match nvstreammux batch-size
+batch-size=1
+# 0=FP32 1=INT8 2=FP16
+network-mode=1
+# 0 = detector
+network-type=0
 num-detected-classes=3
-gie-unique-id=1             # this nvinfer's ID (matters once a secondary is added)
-interval=0                  # infer every frame (raise later to save GPU)
+# this nvinfer's ID (matters once a secondary is added)
+gie-unique-id=1
+# infer every frame (raise later to save GPU)
+interval=0
 
 # --- output parsing (DetectNet_v2: coverage grid + bbox grid) ---
 output-blob-names=output_cov/Sigmoid:0;output_bbox/BiasAdd:0
-cluster-mode=2              # 2 = NMS
+# 2 = NMS
+cluster-mode=2
 
 [class-attrs-all]
-pre-cluster-threshold=0.4   # minimum confidence
+# minimum confidence
+pre-cluster-threshold=0.4
 nms-iou-threshold=0.5
 topk=20
 ```
+
+Paths inside the config are resolved **relative to the config file**; the
+`config-file-path` passed from C is relative to the **current directory**
+(`"config/pgie_peoplenet.txt"`; `~` is not expanded outside a shell).
 
 No `parse-bbox-func` needed: DetectNet_v2 is what `nvinfer`'s built-in parser
 decodes by default.
@@ -174,6 +205,236 @@ gst-launch-1.0 \
    the step above makes it reproducible).
 
 **Done when:** `./retail-counter media/sample_720p.h264` shows boxes on people.
+
+---
+
+### 3.5 Engine: where it comes from (and building it by hand)
+
+NVIDIA ships the portable model (`.onnx`) + INT8 calibration table, **never an
+`.engine`**: an engine is compiled for one GPU + TensorRT version (here Xavier
+NX, TensorRT 8.5.2). On the first run `nvinfer` finds no file at
+`model-engine-file`, builds from `onnx-file` + `int8-calib-file` (several
+minutes, silent), and saves it under that name
+(`<model>_b<batch>_gpu<id>_<precision>.engine`). Changing `batch-size` or
+`network-mode` changes the name → rebuild.
+
+To build it yourself (shows progress, lets you benchmark):
+
+```bash
+cd ~/code/retail-counter/models/peoplenet
+/usr/src/tensorrt/bin/trtexec \
+  --onnx=resnet34_peoplenet_int8.onnx \
+  --int8 \
+  --calib=resnet34_peoplenet_int8.txt \
+  --minShapes=\'input_1:0\':1x3x544x960 \
+  --optShapes=\'input_1:0\':1x3x544x960 \
+  --maxShapes=\'input_1:0\':1x3x544x960 \
+  --saveEngine=resnet34_peoplenet_int8.onnx_b1_gpu0_int8.engine
+```
+
+- `input_1:0` is the input name (first entry of the calibration table); the
+  escaped quotes are needed because the name contains `:`.
+- If `trtexec` complains the model is static, drop the three `--*Shapes` lines.
+- `--saveEngine` must match `model-engine-file` exactly.
+- Benchmark only: `trtexec --loadEngine=<file>.engine` → `Throughput: … qps`.
+
+### 3.6 Performance
+
+- **Power mode.** The board was in `MODE_10W_DESKTOP` (GPU capped at 510 MHz
+  of 1109 MHz). For inference: `sudo nvpmodel -m 8` (20 W, 6 cores) and
+  `sudo jetson_clocks` (resets on reboot). Check with `sudo nvpmodel -q`.
+- **Don't `g_print` every frame** in the probe (especially over SSH): print
+  every N frames or only when the count changes.
+- `interval=1` in the config infers every other frame (the tracker fills gaps
+  later).
+
+---
+
+## 4. Stage 10 (moved up) — PeopleNet → FaceDetect
+
+Primary detector finds **people** in the whole frame; a **secondary detector**
+runs only inside each person box and finds **faces**.
+
+```
+uridecodebin → nvstreammux → nvinfer (PGIE: PeopleNet, gie-unique-id=1)
+             → nvinfer (SGIE: FaceDetect, gie-unique-id=2, on class 0 of GIE 1)
+             → nvvideoconvert → nvdsosd → nv3dsink
+```
+
+Demo video: `media/sample-videos/face-demographics-walking.mp4` (768×432).
+
+### 4.1 Download FaceDetect
+
+NGC model `nvidia/tao/facenet`, version **`pruned_quantized_v2.0.1`**:
+DetectNet_v2 (same output format as PeopleNet), 1 class (`face`), input
+3×416×736, shipped as an **encrypted `.etlt`** (key `nvidia_tlt`) — not ONNX.
+
+```bash
+cd ~/code/retail-counter
+mkdir -p models/facenet && cd models/facenet
+wget --content-disposition 'https://api.ngc.nvidia.com/v2/models/nvidia/tao/facenet/versions/pruned_quantized_v2.0.1/zip' -O facenet.zip
+unzip facenet.zip && rm facenet.zip
+echo face > labels.txt
+ls   # int8_calibration.txt  labels.txt  model.etlt
+```
+
+The calibration table header is `TRT-8001-…` (made with TensorRT 8.0), older
+than the Jetson's 8.5.2 → build in **FP16** to avoid depending on it. INT8 can
+be tried later (`-t int8 -c int8_calibration.txt`).
+
+### 4.2 Engine
+
+`trtexec` can't read `.etlt` (it's encrypted). Two options:
+
+**A. Let `nvinfer` build it** (simplest): the config below has
+`tlt-encoded-model` + `tlt-model-key`; first run builds
+`model.etlt_b16_gpu0_fp16.engine`.
+
+**B. Build it by hand with `tao-converter`** — NVIDIA's tool that decrypts the
+`.etlt` and builds the engine. Use the build matching this Jetson's TensorRT
+(8.5.2.2, aarch64):
+
+```bash
+mkdir -p ~/.local/bin && cd ~/.local/bin
+wget -q 'https://api.ngc.nvidia.com/v2/resources/nvidia/tao/tao-converter/versions/v4.0.0_trt8.5.2.2_aarch64/files/tao-converter'
+chmod +x tao-converter
+
+cd ~/code/retail-counter/models/facenet
+TRT_LIB_PATH=/usr/lib/aarch64-linux-gnu TRT_INCLUDE_PATH=/usr/include/aarch64-linux-gnu \
+tao-converter \
+  -k nvidia_tlt \
+  -d 3,416,736 \
+  -o output_cov/Sigmoid,output_bbox/BiasAdd \
+  -t fp16 \
+  -m 16 \
+  -e model.etlt_b16_gpu0_fp16.engine \
+  model.etlt
+```
+
+| Flag | Meaning |
+|---|---|
+| `-k nvidia_tlt` | Key to decrypt the `.etlt` (published on the model card) |
+| `-d 3,416,736` | Input C,H,W |
+| `-o …` | Output layer names (same two as PeopleNet, without `:0` — this is a UFF/etlt model, not ONNX) |
+| `-t fp16` | Precision (`fp32`, `fp16`, `int8`) |
+| `-m 16` | Max batch: a secondary runs on **every person crop** of the frame at once, so batch > 1 |
+| `-e …` | Output engine; must match `model-engine-file` in the config |
+
+If it fails loading `libcrypto`/`libssl`: `sudo apt install libssl-dev`.
+
+### 4.3 Config: `config/sgie_facenet.txt`
+
+```ini
+[property]
+gpu-id=0
+
+# --- preprocessing ---
+# 1/255
+net-scale-factor=0.0039215697906911373
+# 0 = RGB
+model-color-format=0
+infer-dims=3;416;736
+# person crops are tall, the network input is wide: scale without
+# stretching the face, pad the rest
+maintain-aspect-ratio=1
+symmetric-padding=1
+
+# --- model files ---
+tlt-encoded-model=../models/facenet/model.etlt
+tlt-model-key=nvidia_tlt
+uff-input-blob-name=input_1
+labelfile-path=../models/facenet/labels.txt
+model-engine-file=../models/facenet/model.etlt_b16_gpu0_fp16.engine
+
+# --- how to run it ---
+# up to 16 person crops per batch
+batch-size=16
+# 2 = FP16
+network-mode=2
+# 0 = detector
+network-type=0
+num-detected-classes=1
+
+# --- secondary mode ---
+# 2 = run on objects (crops), not on the full frame
+process-mode=2
+# this nvinfer's ID; faces in the metadata carry unique_component_id=2
+gie-unique-id=2
+# only on objects produced by the PGIE (gie-unique-id=1) ...
+operate-on-gie-id=1
+# ... of class 0 = person
+operate-on-class-ids=0
+# skip people too small to contain a usable face
+input-object-min-width=40
+input-object-min-height=80
+
+# --- output parsing (DetectNet_v2, same as PeopleNet) ---
+output-blob-names=output_cov/Sigmoid;output_bbox/BiasAdd
+# 2 = NMS
+cluster-mode=2
+
+[class-attrs-all]
+pre-cluster-threshold=0.3
+nms-iou-threshold=0.4
+# at most a couple of faces per person crop
+topk=2
+```
+
+**PGIE change:** PeopleNet itself also outputs `bag` (1) and `face` (2). To see
+only FaceDetect's faces, add under `[property]` in `pgie_peoplenet.txt`:
+
+```ini
+# keep only person (0); faces come from the secondary
+filter-out-class-ids=1;2
+```
+
+Key ideas:
+
+- `process-mode=2` + `operate-on-gie-id` + `operate-on-class-ids` is what makes
+  an `nvinfer` a **secondary**: it crops each matching object, batches the
+  crops, and runs on them.
+- A secondary **detector** adds **new `NvDsObjectMeta`** (one per face) with
+  coordinates already mapped back to the full frame, `unique_component_id=2`
+  and `parent` pointing at the person. (A secondary *classifier* would instead
+  add `NvDsClassifierMeta` to the person.)
+- Without a tracker, the SGIE runs on every person every frame. With
+  `nvtracker` (stage 3) it can skip objects it already processed.
+
+### 4.4 Test from the command line
+
+```bash
+export DISPLAY=:1 XAUTHORITY=/run/user/1000/gdm/Xauthority
+cd ~/code/retail-counter
+gst-launch-1.0 \
+  uridecodebin uri=file://$PWD/media/sample-videos/face-demographics-walking.mp4 ! m.sink_0 \
+  nvstreammux name=m batch-size=1 width=768 height=432 ! \
+  nvinfer config-file-path=config/pgie_peoplenet.txt ! \
+  nvinfer config-file-path=config/sgie_facenet.txt ! \
+  nvvideoconvert ! nvdsosd ! nv3dsink
+```
+
+Expected: a box on each person and a smaller box on each visible face.
+
+### 4.5 Port it to `main.c`
+
+1. Create a second `nvinfer` (`"secondary-nvinference-engine"`) with
+   `config-file-path` = `"config/sgie_facenet.txt"`, and `nvdsosd`.
+2. Link `streammux → pgie → sgie → nvvidconv → nvosd → sink`.
+3. `nvstreammux` `width`/`height` = the video's size (768×432 for this one).
+   Better: pass them as command-line arguments.
+4. Move the probe to the **sgie src pad** (or the osd sink pad) so it sees
+   both people and faces, and count by origin:
+
+   ```c
+   for (NvDsMetaList *l_obj = frame_meta->obj_meta_list; l_obj; l_obj = l_obj->next) {
+     NvDsObjectMeta *obj = (NvDsObjectMeta *)l_obj->data;
+     if (obj->unique_component_id == 1 && obj->class_id == 0) people++;
+     else if (obj->unique_component_id == 2) faces++;   /* obj->parent = its person */
+   }
+   ```
+
+**Done when:** the app shows person and face boxes on
+`face-demographics-walking.mp4` and prints people/faces counts.
 
 ---
 

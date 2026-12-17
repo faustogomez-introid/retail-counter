@@ -14,3 +14,6 @@ engines/
 
 # downloaded models (NVIDIA licence; fetch with the steps in docs/LEARNING_PLAN.md)
 models/
+
+# Intel sample videos (shallow clone, CC-BY 4.0; see docs/LEARNING_PLAN.md)
+media/sample-videos/
