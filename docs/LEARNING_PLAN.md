@@ -18,16 +18,16 @@ stock sample, then rebuilt inside `retail-counter`.
 | # | Stage | Matching sample / task | Status |
 |---|---|---|---|
 | 0 | File in, video out (`uridecodebin → nvstreammux → sink`) | — | done |
-| 1 | **Inference + OSD** with PeopleNet | `deepstream-test1` + "engines, config, NvInfer… PeopleNet" | in progress (nvinfer + probe done, `nvdsosd` missing) |
-| 2 | Probe: count people per frame | `deepstream-test1` | |
-| 3 | Tracker (`nvtracker`), then a secondary model | `deepstream-test2` | |
+| 1 | **Inference + OSD** with PeopleNet | `deepstream-test1` + "engines, config, NvInfer… PeopleNet" | done |
+| 2 | Probe: count people per frame | `deepstream-test1` | done (people + faces, by `unique_component_id`) |
+| 3 | Tracker (`nvtracker`), then a secondary model | `deepstream-test2` | **next** |
 | 4 | JPEG snapshots of detected objects | `deepstream-image-meta-test` | |
 | 5 | Zones (ROIs) + custom metadata (time in zone) | `deepstream-user-metadata-test` | |
 | 6 | Multiple sources + RTSP input, `nvmultistreamtiler` | `deepstream-test3` | |
 | 7 | RTSP output / save to file in H.265 (optional) | test1–3 variants | |
 | 8 | Graphviz pipeline graphs | `GST_DEBUG_DUMP_DOT_DIR` | |
 | 9 | Raw tensor output + custom parsing | `deepstream-infer-tensor-meta-test` | |
-| 10 | PeopleNet → FaceDetect (§4, moved up); YoloV5 → FaceDetect → FacialLandmarks → Tracker (2 sources) | "Programación de pipeline… PeopleNet->FaceDetect" | **next** (PeopleNet → FaceDetect) |
+| 10 | PeopleNet → FaceDetect (§4, moved up); YoloV5 → FaceDetect → FacialLandmarks → Tracker (2 sources) | "Programación de pipeline… PeopleNet->FaceDetect" | PeopleNet → FaceDetect done |
 | 11 | OpenCV plugin, ONet (MTCNN) as secondary | `deepstream-opencv-test` | |
 | 12 | Pose estimation (ResNet18 / DenseNet) | `deepstream_pose_estimation` | |
 | 13 | Primary → secondary classifier on a fixed ROI | | |
@@ -438,6 +438,6 @@ Expected: a box on each person and a smaller box on each visible face.
 
 ---
 
-## Next: Stage 2 — counting probe
+## Next: Stage 3 — tracker (`nvtracker`)
 
 _To be written._
