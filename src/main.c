@@ -189,7 +189,7 @@ int main(int argc, char *argv[]) {
   g_object_set(
       G_OBJECT(tracker), "ll-lib-file",
       "/opt/nvidia/deepstream/deepstream/lib/libnvds_nvmultiobjecttracker.so",
-      "ll-config-file", "config/tracker/congif_tracker_NvDFC_perf.yaml)",
+      "ll-config-file", "config/tracker/config_tracker_NvDCF_perf.yml",
       "tracker-width", width, "tracker-height", height, "gpu-id", 0,
       "display-tracking-id", TRUE, NULL);
 
