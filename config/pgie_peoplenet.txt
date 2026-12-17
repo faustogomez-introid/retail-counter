@@ -1,0 +1,9 @@
+[property]
+gpu-id=0
+# --- preprocessing ---
+net-scale-factor=0.00392156862745098  # 1/255: pixels 0-255 -> 0-1
+model-color-format=0                  # 0 = RGB
+infer-dims=3;544;960                  # C;H;W of the network input
+maintain-aspect-ratio=0
+
+

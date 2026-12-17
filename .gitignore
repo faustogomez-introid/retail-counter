@@ -11,3 +11,6 @@ engines/
 *.swp
 .*.swp
 .clangd/
+
+# downloaded models (NVIDIA licence; fetch with the steps in docs/LEARNING_PLAN.md)
+models/
