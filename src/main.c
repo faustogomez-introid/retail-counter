@@ -4,6 +4,8 @@
 #include "gst/gstcaps.h"
 #include "gst/gstelement.h"
 #include "gst/gstelementfactory.h"
+#include "gst/gstevent.h"
+#include "gst/gstmemory.h"
 #include "gst/gstmessage.h"
 #include "gst/gstobject.h"
 #include "gst/gstpad.h"
@@ -11,11 +13,15 @@
 #include "gst/gststructure.h"
 #include "gst/gstutils.h"
 #include "gstnvdsmeta.h"
+#include "nvbufsurface.h"
+#include "nvds_obj_encode.h"
 #include "nvds_roi_meta.h"
 #include "nvdsmeta.h"
 #include <cuda_runtime_api.h>
+#include <glib-unix.h>
 #include <gst/gst.h>
 #include <gst/rtsp-server/rtsp-server.h>
+#include <stdio.h>
 #include <string.h>
 #include <unistd.h>
 
@@ -46,10 +52,29 @@ static void cb_newpad(GstElement *decodebin, GstPad *decoder_src_pad,
   }
 }
 
+static void cb_source_setup(GstElement *bin, GstElement *source,
+                            gpointer data) {
+  if (g_object_class_find_property(G_OBJECT_GET_CLASS(source), "latency"))
+    g_object_set(G_OBJECT(source), "latency", 200, NULL);
+}
+
+static gboolean on_sigint(gpointer data) {
+  g_print("\nCtrl+C: stopping\n");
+  gst_element_send_event(GST_ELEMENT(data), gst_event_new_eos());
+  return G_SOURCE_REMOVE;
+}
+
 static GstPadProbeReturn
 pgie_src_pad_buffer_probe(GstPad *pad, GstPadProbeInfo *info, gpointer data) {
+  NvDsObjEncCtxHandle enc_ctx = (NvDsObjEncCtxHandle)data;
   GstBuffer *buf = (GstBuffer *)info->data;
   NvDsBatchMeta *batch_meta = gst_buffer_get_nvds_batch_meta(buf);
+
+  GstMapInfo inmap = GST_MAP_INFO_INIT;
+  if (!gst_buffer_map(buf, &inmap, GST_MAP_READ))
+    return GST_PAD_PROBE_OK;
+  NvBufSurface *surface = (NvBufSurface *)inmap.data;
+  gboolean queued = FALSE;
 
   for (NvDsMetaList *l_frame = batch_meta->frame_meta_list; l_frame != NULL;
        l_frame = l_frame->next) {
@@ -65,10 +90,25 @@ pgie_src_pad_buffer_probe(GstPad *pad, GstPadProbeInfo *info, gpointer data) {
           g_hash_table_add(seen_people[src], key);
           g_print("source %u new person id=%" G_GUINT64_FORMAT " (total %u)\n",
                   src, obj->object_id, g_hash_table_size(seen_people[src]));
+          NvDsObjEncUsrArgs user_data = {0};
+          user_data.saveImg = TRUE;
+          user_data.attachUsrMeta = TRUE;
+          user_data.scaleImg = FALSE;
+          user_data.quality = 85;
+          snprintf(user_data.fileNameImg, sizeof(user_data.fileNameImg),
+                   "thumbs/src%u_id%" G_GUINT64_FORMAT ".jpg", src,
+                   obj->object_id);
+          nvds_obj_enc_process(enc_ctx, &user_data, surface, obj, frame_meta);
+          queued = true;
         }
       }
     }
   }
+
+  if (queued)
+    nvds_obj_enc_finish(enc_ctx);
+  gst_buffer_unmap(buf, &inmap);
+
   return GST_PAD_PROBE_OK;
 }
 
@@ -175,12 +215,19 @@ int main(int argc, char *argv[]) {
     g_object_set_data(G_OBJECT(src), "source-index", GUINT_TO_POINTER(i));
     g_signal_connect(G_OBJECT(src), "pad-added", G_CALLBACK(cb_newpad),
                      streammux);
+    g_signal_connect(G_OBJECT(src), "source-setup", G_CALLBACK(cb_source_setup),
+                     NULL);
     gst_bin_add(GST_BIN(pipeline), src);
   }
 
+  gboolean live = FALSE;
+  for (guint i = 0; i < num_sources; i++) {
+    if (g_str_has_prefix(uris[i], "rtsp://"))
+      live = TRUE;
+  }
   g_object_set(G_OBJECT(streammux), "batch-size", num_sources, "width",
                MUXER_WIDTH, "height", MUXER_HEIGHT, "batched-push-timeout",
-               40000, "live-source", 0, NULL);
+               live ? 66666 : 40000, "live-source", live, NULL);
 
   g_object_set(G_OBJECT(pgie_people), "config-file-path",
                "config/pgie_peoplenet_b4.txt", NULL);
@@ -201,6 +248,9 @@ int main(int argc, char *argv[]) {
   g_object_set(G_OBJECT(tiler), "rows", tiler_rows, "columns", tiler_columns,
                "width", 1280, "height", 720, NULL);
 
+  if (live)
+    g_object_set(G_OBJECT(sink), "sync", FALSE, NULL);
+
   GstBus *bus = gst_pipeline_get_bus(GST_PIPELINE(pipeline));
   guint bus_watch_id = gst_bus_add_watch(bus, bus_call, loop);
   gst_object_unref(bus);
@@ -214,15 +264,25 @@ int main(int argc, char *argv[]) {
     return -1;
   }
 
-  g_print("Playing URI: %s\n", argv[1]);
+  NvDsObjEncCtxHandle enc_ctx = nvds_obj_enc_create_context(0);
+  if (!enc_ctx) {
+    g_printerr("Could not create the JPEG encoder context.\n");
+    return -1;
+  }
+  g_mkdir_with_parents("thumbs", 0775);
+
+  g_print("Playing %u source(s), %s\n", num_sources, live ? "live" : "files");
   gst_element_set_state(pipeline, GST_STATE_PLAYING);
   GstPad *inf_pad = gst_element_get_static_pad(sgie_face, "src");
   gst_pad_add_probe(inf_pad, GST_PAD_PROBE_TYPE_BUFFER,
-                    pgie_src_pad_buffer_probe, NULL, NULL);
+                    pgie_src_pad_buffer_probe, enc_ctx, NULL);
   gst_object_unref(inf_pad);
+
+  g_unix_signal_add(SIGINT, on_sigint, pipeline);
   g_main_loop_run(loop);
 
   gst_element_set_state(pipeline, GST_STATE_NULL);
+  nvds_obj_enc_destroy_context(enc_ctx);
   gst_object_unref(GST_OBJECT(pipeline));
   g_source_remove(bus_watch_id);
   g_main_loop_unref(loop);
