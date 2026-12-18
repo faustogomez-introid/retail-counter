@@ -20,10 +20,10 @@ the assigned task list.
 | 1 | **Inference + OSD** with PeopleNet | `deepstream-test1` + "engines, config, NvInfer… PeopleNet" | done |
 | 2 | Probe: count people per frame | `deepstream-test1` | done (people + faces, by `unique_component_id`) |
 | 3 | Tracker (`nvtracker`), then a secondary model | `deepstream-test2` | done (NvDCF_perf, 640×384, unique people) |
-| 4 | JPEG thumbnails of new people | `deepstream-image-meta-test` | **next** (§8) |
+| 4 | JPEG thumbnails of new people | `deepstream-image-meta-test` | done (§8; first-crop filter still open) |
 | 5 | Zones (ROIs) + custom metadata (time in zone) | `deepstream-user-metadata-test` | |
 | 6 | Multiple sources, `nvmultistreamtiler` | `deepstream-test3` | done (1–4 sources, tiled) |
-| 7 | RTSP input (simulated cameras), RTSP output / save to file in H.265 | `deepstream-test3` + test1–3 variants | simulated cameras and reading done; event clips (§9) come before continuous recording (§7.4) |
+| 7 | RTSP input (simulated cameras), RTSP output / save to file in H.265 | `deepstream-test3` + test1–3 variants | simulated cameras and reading done; **next:** event clips (§9), continuous recording (§7.4) later |
 | 8 | Graphviz pipeline graphs | `GST_DEBUG_DUMP_DOT_DIR` | |
 | 9 | Raw tensor output + custom parsing | `deepstream-infer-tensor-meta-test` | |
 | 10 | PeopleNet → FaceDetect (§4, moved up) | "Programación de pipeline… PeopleNet->FaceDetect" | done |
@@ -1033,7 +1033,7 @@ the PC with boxes drawn; `--out rtsp` can be watched in VLC on the PC at
 
 ---
 
-## 8. Stage 4 — Thumbnails of new people (`nvds_obj_encode`) — **next**
+## 8. Stage 4 — Thumbnails of new people (`nvds_obj_encode`) — **done**
 
 When the tracker gives a person a new ID, save a JPEG of that person's box:
 `thumbs/src0_id17.jpg`. The trigger is the "new person" event the probe already
@@ -1206,11 +1206,187 @@ same as without thumbnails.
 
 ---
 
-## 9. Event clips (Smart Record) — after stage 4
+## 9. Event clips with Smart Record — **next**
 
-_To be written._ A clip of a few seconds before and after each new person,
-saved with DeepStream Smart Record from `nvurisrcbin` (which also brings RTSP
-reconnect), named like the thumbnail: `clips/src0_id17.mp4`.
+For each new person on an RTSP camera, save a short MP4 of what happened
+around them: a few seconds **before** they appeared and a few **after**,
+named like the thumbnail: `clips/src0_id17.mp4` next to
+`thumbs/src0_id17.jpg`.
+
+### 9.1 Concepts
+
+**Smart Record** is built into `nvurisrcbin`, DeepStream's replacement for
+`uridecodebin`. Inside the bin, the camera's **encoded** stream is split
+before the decoder: one branch is decoded for the pipeline as before, the
+other goes into a rolling **cache** of the last N seconds of H.265.
+
+```
+nvurisrcbin (RTSP)
+  rtspsrc ─► depay ─► parse ─► tee ─► decoder ─► vsrc_0 pad ─► nvstreammux ─► …
+                                └──► cache (last 10 s of H.265) ─► [start-sr] ─► mp4 ─► clips/
+```
+
+- **No re-encoding:** the clip is the camera's own H.265 copied into an MP4,
+  so it costs almost nothing. The flip side: it is recorded **before**
+  inference, so it has **no boxes** drawn on it.
+- **Triggered from our code:** the "new person" decision is in the probe, so
+  the probe asks the source bin to record by emitting the `start-sr` action
+  signal (a signal you *call*, like a method):
+  `start-sr(&session_id, seconds_before, seconds_after, user_data)`.
+- **`sr-done`** is emitted when the MP4 has been written and closed. It
+  carries an `NvDsSRRecordingInfo` (file name, folder, duration in ms, size)
+  and the same `user_data` given to `start-sr`: we pass the person's
+  `object_id` through it.
+- **One clip at a time per source.** A `start-sr` while that source is
+  already recording is ignored without an error; check the read-only
+  property `smart-rec-status` first. A person who appears during a recording
+  is in that clip anyway.
+- **RTSP only.** Smart Record needs `type=rtsp`. From this stage on the app
+  takes **only `rtsp://` sources** (cameras, or the simulator of §7.2 for
+  testing); local files are no longer accepted.
+
+Measured on this board against the simulated camera (§7.2): `start-sr` with
+3 s before + 4 s after gave a 6.7 s, 1280×720 H.265 MP4 of ~250 KB; the start
+snaps to a keyframe (one per second in the simulator), so lengths are
+approximate. Generated file name: `<prefix>_<source-id>_<session>_<date-time>_<n>.mp4`.
+
+### 9.2 Replace `uridecodebin` with `nvurisrcbin`
+
+**Accept only RTSP.** In the argument loop, reject anything else instead of
+converting file paths to `file://` URIs:
+
+```c
+if (!g_str_has_prefix(argv[i + 1], "rtsp://")) {
+  g_printerr("Not an RTSP URI: %s (only rtsp:// sources are supported)\n", argv[i + 1]);
+  return -1;   /* free the uris[] already copied first */
+}
+uris[i] = g_strdup(argv[i + 1]);
+```
+
+With every source live, the `live` check from §7.3 can go: set
+`live-source=1`, `batched-push-timeout=66666` and the sink's `sync=FALSE`
+unconditionally, and print just `Playing N source(s)`.
+
+Keep each source element in an array (the probe needs it to emit
+`start-sr`), and configure every source for RTSP and Smart Record:
+
+```c
+static GstElement *sources[MAX_SOURCES];
+
+/* in the source loop */
+GstElement *src = gst_element_factory_make("nvurisrcbin", name);
+g_object_set(G_OBJECT(src),
+             "uri", uris[i],
+             "source-id", (gint)i,
+             "type", 2,                      /* rtsp: required for Smart Record */
+             "latency", 200,                 /* ms, replaces cb_source_setup */
+             "rtsp-reconnect-interval", 10,  /* s without data -> reconnect */
+             "smart-record", 2,              /* 2 = local events (our probe) */
+             "smart-rec-dir-path", "clips",
+             "smart-rec-file-prefix", name,  /* "source-0", ... */
+             "smart-rec-cache", 10,          /* s kept before the trigger */
+             "smart-rec-mode", 1,            /* video only */
+             "smart-rec-default-duration", 20, NULL);
+g_signal_connect(G_OBJECT(src), "sr-done", G_CALLBACK(cb_sr_done), NULL);
+sources[i] = src;
+```
+
+- **Remove `cb_source_setup`** and its `source-setup` connect:
+  `nvurisrcbin` has no such signal; `latency` is a property of the bin.
+  `rtsp-reconnect-interval` is the reconnect from §7.3's "Later".
+- **Fix `cb_newpad`.** `nvurisrcbin` adds its `vsrc_0` pad **before** caps
+  are set, so `gst_pad_get_current_caps()` returns `NULL` and
+  `gst_caps_get_structure(NULL, 0)` crashes. Query the pad's possible caps
+  instead:
+
+  ```c
+  GstCaps *caps = gst_pad_query_caps(decoder_src_pad, NULL);
+  ```
+
+- `g_mkdir_with_parents("clips", 0775);` next to the `thumbs` one.
+- `.gitignore`: `clips/`.
+
+### 9.3 Trigger from the probe
+
+```c
+#include "gst-nvdssr.h"
+#define CLIP_BEFORE_S 5
+#define CLIP_AFTER_S 10
+
+/* for a new tracked person, after queuing the thumbnail */
+gboolean busy = FALSE;
+g_object_get(G_OBJECT(sources[src]), "smart-rec-status", &busy, NULL);
+if (busy) {
+  g_print("source %u: id %" G_GUINT64_FORMAT " is in the clip being recorded\n",
+          src, obj->object_id);
+} else {
+  NvDsSRSessionId session = 0;
+  g_signal_emit_by_name(sources[src], "start-sr", &session, CLIP_BEFORE_S,
+                        CLIP_AFTER_S, GSIZE_TO_POINTER(obj->object_id));
+}
+```
+
+`GSIZE_TO_POINTER` packs the 64-bit `object_id` into the `gpointer`, the same
+trick as the hash table keys.
+
+### 9.4 Rename in `sr-done`
+
+The file name cannot be chosen when recording starts, so rename it when it is
+done. The signal's first two arguments are the recording info and our
+`user_data`; the source index comes from the bin (`"source-index"`, set in
+§6.4):
+
+```c
+#include <glib/gstdio.h>   /* g_rename */
+
+static void cb_sr_done(GstElement *bin, gpointer info_ptr, gpointer user_data,
+                       gpointer data) {
+  NvDsSRRecordingInfo *info = (NvDsSRRecordingInfo *)info_ptr;
+  guint src = GPOINTER_TO_UINT(g_object_get_data(G_OBJECT(bin), "source-index"));
+  guint64 id = GPOINTER_TO_SIZE(user_data);
+
+  gchar *from = g_build_filename(info->dirpath, info->filename, NULL);
+  gchar *to = g_strdup_printf("clips/src%u_id%" G_GUINT64_FORMAT ".mp4", src, id);
+  if (g_rename(from, to) == 0)
+    g_print("clip saved: %s (%.1f s)\n", to, info->duration / 1000.0);
+  else
+    g_printerr("clip saved as %s (rename failed)\n", from);
+  g_free(from);
+  g_free(to);
+}
+```
+
+No Makefile change: Smart Record lives inside the `nvurisrcbin` plugin, and
+`gst-nvdssr.h` only provides the types.
+
+### 9.5 Test
+
+```bash
+cd ~/code/retail-counter && make && rm -rf thumbs clips
+./retail-counter rtsp://192.168.1.126:8554/cam1 rtsp://192.168.1.126:8554/cam2
+# wait for a few "clip saved" lines, Ctrl+C
+ls -la clips thumbs
+gst-discoverer-1.0 clips/src0_id0.mp4 | grep -E "Duration|codec"
+```
+
+Copy one to the PC and play it:
+`scp 'fausto@192.168.1.239:code/retail-counter/clips/*.mp4' /tmp/`.
+
+**Done when:** every `clip saved: clips/srcS_idN.mp4` has a matching
+`thumbs/srcS_idN.jpg`; the clip (~15 s) shows the person arriving; people
+appearing during a recording print "is in the clip being recorded"; a file
+path as input is rejected with a clear message.
+
+### 9.6 What to observe
+
+- **Busy skips.** With people arriving every few seconds, most IDs fall into
+  an ongoing clip. That is fine for evidence; to know which clip holds an ID,
+  log `id -> current clip` when skipping.
+- **Ctrl+C during a recording.** EOS should close the clip; check whether the
+  last one plays.
+- **Size.** ~40 KB/s at the simulator's bitrate: a 15 s clip is ~0.6 MB.
+- **Reconnect.** `docker stop rtsp-sim`, wait, start it again: with
+  `rtsp-reconnect-interval` the app should keep running and resume.
 
 ---
 

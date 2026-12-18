@@ -23,3 +23,6 @@ third_party/
 
 # thumbnails written by the app
 thumbs/
+
+# event clips written by the app (Smart Record)
+clips/

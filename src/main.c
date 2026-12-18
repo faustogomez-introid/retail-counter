@@ -1,3 +1,4 @@
+#include "gst-nvdssr.h"
 #include "gst/gstbin.h"
 #include "gst/gstbuffer.h"
 #include "gst/gstbus.h"
@@ -19,6 +20,7 @@
 #include "nvdsmeta.h"
 #include <cuda_runtime_api.h>
 #include <glib-unix.h>
+#include <glib/gstdio.h>
 #include <gst/gst.h>
 #include <gst/rtsp-server/rtsp-server.h>
 #include <stdio.h>
@@ -26,12 +28,38 @@
 #include <unistd.h>
 
 #define MAX_SOURCES 4
+#define CLIP_BEFORE_S 5
+#define CLIP_AFTER_S 10
+
+/* JPEG thumbnails of new people (nvds_obj_enc). Disabled: together with
+ * Smart Record it used up 3-4 GB of memory in seconds and froze the Jetson
+ * (see docs/LEARNING_PLAN.md, section 9). Set to 1 to turn them back on. */
+#define THUMBNAILS 0
 
 static GHashTable *seen_people[MAX_SOURCES];
+static GstElement *sources[MAX_SOURCES];
+
+static void cb_sr_done(GstElement *bin, gpointer info_ptr, gpointer user_data,
+                       gpointer data) {
+  NvDsSRRecordingInfo *info = (NvDsSRRecordingInfo *)info_ptr;
+  guint src =
+      GPOINTER_TO_UINT(g_object_get_data(G_OBJECT(bin), "source-index"));
+  guint64 id = GPOINTER_TO_SIZE(user_data);
+
+  gchar *from = g_build_filename(info->dirpath, info->filename, NULL);
+  gchar *to =
+      g_strdup_printf("clips/src%u_id%" G_GUINT64_FORMAT ".mp4", src, id);
+  if (g_rename(from, to) == 0)
+    g_print("clip saved: %s (%.1f s)\n", to, info->duration / 1000.0);
+  else
+    g_printerr("clip saved as %s (rename failed)\n", from);
+  g_free(from);
+  g_free(to);
+}
 
 static void cb_newpad(GstElement *decodebin, GstPad *decoder_src_pad,
                       gpointer data) {
-  GstCaps *caps = gst_pad_get_current_caps(decoder_src_pad);
+  GstCaps *caps = gst_pad_query_caps(decoder_src_pad, NULL);
   const GstStructure *str = gst_caps_get_structure(caps, 0);
   const gchar *struct_name = gst_structure_get_name(str);
 
@@ -52,12 +80,6 @@ static void cb_newpad(GstElement *decodebin, GstPad *decoder_src_pad,
   }
 }
 
-static void cb_source_setup(GstElement *bin, GstElement *source,
-                            gpointer data) {
-  if (g_object_class_find_property(G_OBJECT_GET_CLASS(source), "latency"))
-    g_object_set(G_OBJECT(source), "latency", 200, NULL);
-}
-
 static gboolean on_sigint(gpointer data) {
   g_print("\nCtrl+C: stopping\n");
   gst_element_send_event(GST_ELEMENT(data), gst_event_new_eos());
@@ -66,15 +88,17 @@ static gboolean on_sigint(gpointer data) {
 
 static GstPadProbeReturn
 pgie_src_pad_buffer_probe(GstPad *pad, GstPadProbeInfo *info, gpointer data) {
-  NvDsObjEncCtxHandle enc_ctx = (NvDsObjEncCtxHandle)data;
   GstBuffer *buf = (GstBuffer *)info->data;
   NvDsBatchMeta *batch_meta = gst_buffer_get_nvds_batch_meta(buf);
 
+#if THUMBNAILS
+  NvDsObjEncCtxHandle enc_ctx = (NvDsObjEncCtxHandle)data;
   GstMapInfo inmap = GST_MAP_INFO_INIT;
   if (!gst_buffer_map(buf, &inmap, GST_MAP_READ))
     return GST_PAD_PROBE_OK;
   NvBufSurface *surface = (NvBufSurface *)inmap.data;
   gboolean queued = FALSE;
+#endif
 
   for (NvDsMetaList *l_frame = batch_meta->frame_meta_list; l_frame != NULL;
        l_frame = l_frame->next) {
@@ -90,6 +114,7 @@ pgie_src_pad_buffer_probe(GstPad *pad, GstPadProbeInfo *info, gpointer data) {
           g_hash_table_add(seen_people[src], key);
           g_print("source %u new person id=%" G_GUINT64_FORMAT " (total %u)\n",
                   src, obj->object_id, g_hash_table_size(seen_people[src]));
+#if THUMBNAILS
           NvDsObjEncUsrArgs user_data = {0};
           user_data.saveImg = TRUE;
           user_data.attachUsrMeta = TRUE;
@@ -100,14 +125,29 @@ pgie_src_pad_buffer_probe(GstPad *pad, GstPadProbeInfo *info, gpointer data) {
                    obj->object_id);
           nvds_obj_enc_process(enc_ctx, &user_data, surface, obj, frame_meta);
           queued = true;
+#endif
+          gboolean busy = FALSE;
+          g_object_get(G_OBJECT(sources[src]), "smart-rec-status", &busy, NULL);
+          if (busy) {
+            g_print("source %u: id %" G_GUINT64_FORMAT
+                    " is in the clip being recorded\n",
+                    src, obj->object_id);
+          } else {
+            NvDsSRSessionId session = 0;
+            g_signal_emit_by_name(sources[src], "start-sr", &session,
+                                  CLIP_BEFORE_S, CLIP_AFTER_S,
+                                  GSIZE_TO_POINTER(obj->object_id));
+          }
         }
       }
     }
   }
 
+#if THUMBNAILS
   if (queued)
     nvds_obj_enc_finish(enc_ctx);
   gst_buffer_unmap(buf, &inmap);
+#endif
 
   return GST_PAD_PROBE_OK;
 }
@@ -144,27 +184,26 @@ static gboolean bus_call(GstBus *bus, GstMessage *msg, gpointer data) {
 #define MUXER_HEIGHT 720
 
 int main(int argc, char *argv[]) {
-  /* ---- arguments: 1 to MAX_SOURCES videos (file paths or URIs) ---- */
+  /* ---- arguments: 1 to MAX_SOURCES RTSP URIs ---- */
   if (argc < 2 || argc - 1 > MAX_SOURCES) {
-    g_printerr(
-        "Usage: %s <URI or file> [<URI or file> ...]  (1 to %d sources)\n",
-        argv[0], MAX_SOURCES);
+    g_printerr("Usage: %s <rtsp://...> [<rtsp://...> ...]  (1 to %d sources)\n",
+               argv[0], MAX_SOURCES);
     return -1;
   }
   guint num_sources = (guint)(argc - 1);
 
-  /* uris[i] = source i as a URI (file paths are converted to file:// URIs) */
+  /* uris[i] = source i; only rtsp:// is accepted (Smart Record needs RTSP) */
   gchar *uris[MAX_SOURCES] = {NULL};
   for (guint i = 0; i < num_sources; i++) {
     const gchar *arg = argv[i + 1];
-    uris[i] =
-        gst_uri_is_valid(arg) ? g_strdup(arg) : gst_filename_to_uri(arg, NULL);
-    if (!uris[i]) {
-      g_printerr("Invalid URI or file path: %s\n", arg);
+    if (!g_str_has_prefix(arg, "rtsp://")) {
+      g_printerr("Not an RTSP URI: %s (only rtsp:// sources are supported)\n",
+                 arg);
       for (guint j = 0; j < i; j++)
         g_free(uris[j]);
       return -1;
     }
+    uris[i] = g_strdup(arg);
   }
 
   for (guint i = 0; i < num_sources; i++) {
@@ -210,24 +249,24 @@ int main(int argc, char *argv[]) {
   for (guint i = 0; i < num_sources; i++) {
     gchar name[32];
     g_snprintf(name, sizeof(name), "source-%u", i);
-    GstElement *src = gst_element_factory_make("uridecodebin", name);
-    g_object_set(G_OBJECT(src), "uri", uris[i], NULL);
-    g_object_set_data(G_OBJECT(src), "source-index", GUINT_TO_POINTER(i));
+    GstElement *src = gst_element_factory_make("nvurisrcbin", name);
+    g_object_set(G_OBJECT(src), "uri", uris[i], "latency", 200, "source-id",
+                 (guint)i, "type", 2, "rtsp-reconnect-interval", 10,
+                 "smart-record", 2, "smart-rec-dir-path", "clips",
+                 "smart-rec-file-prefix", name, "smart-rec-cache", 10,
+                 "smart-rec-mode", 1, "smart-rec-default-duration", 20, NULL);
     g_signal_connect(G_OBJECT(src), "pad-added", G_CALLBACK(cb_newpad),
                      streammux);
-    g_signal_connect(G_OBJECT(src), "source-setup", G_CALLBACK(cb_source_setup),
-                     NULL);
+    g_object_set_data(G_OBJECT(src), "source-index", GUINT_TO_POINTER(i));
+    g_signal_connect(G_OBJECT(src), "sr-done", G_CALLBACK(cb_sr_done), NULL);
+    sources[i] = src;
     gst_bin_add(GST_BIN(pipeline), src);
   }
 
-  gboolean live = FALSE;
-  for (guint i = 0; i < num_sources; i++) {
-    if (g_str_has_prefix(uris[i], "rtsp://"))
-      live = TRUE;
-  }
+  /* live cameras: batch timeout = one frame interval at 15 fps */
   g_object_set(G_OBJECT(streammux), "batch-size", num_sources, "width",
                MUXER_WIDTH, "height", MUXER_HEIGHT, "batched-push-timeout",
-               live ? 66666 : 40000, "live-source", live, NULL);
+               66666, "live-source", TRUE, NULL);
 
   g_object_set(G_OBJECT(pgie_people), "config-file-path",
                "config/pgie_peoplenet_b4.txt", NULL);
@@ -248,8 +287,7 @@ int main(int argc, char *argv[]) {
   g_object_set(G_OBJECT(tiler), "rows", tiler_rows, "columns", tiler_columns,
                "width", 1280, "height", 720, NULL);
 
-  if (live)
-    g_object_set(G_OBJECT(sink), "sync", FALSE, NULL);
+  g_object_set(G_OBJECT(sink), "sync", FALSE, NULL);
 
   GstBus *bus = gst_pipeline_get_bus(GST_PIPELINE(pipeline));
   guint bus_watch_id = gst_bus_add_watch(bus, bus_call, loop);
@@ -264,14 +302,19 @@ int main(int argc, char *argv[]) {
     return -1;
   }
 
+#if THUMBNAILS
   NvDsObjEncCtxHandle enc_ctx = nvds_obj_enc_create_context(0);
   if (!enc_ctx) {
     g_printerr("Could not create the JPEG encoder context.\n");
     return -1;
   }
   g_mkdir_with_parents("thumbs", 0775);
+#else
+  gpointer enc_ctx = NULL; /* probe data, unused without thumbnails */
+#endif
+  g_mkdir_with_parents("clips", 0775);
 
-  g_print("Playing %u source(s), %s\n", num_sources, live ? "live" : "files");
+  g_print("Playing %u source(s)\n", num_sources);
   gst_element_set_state(pipeline, GST_STATE_PLAYING);
   GstPad *inf_pad = gst_element_get_static_pad(sgie_face, "src");
   gst_pad_add_probe(inf_pad, GST_PAD_PROBE_TYPE_BUFFER,
@@ -282,7 +325,9 @@ int main(int argc, char *argv[]) {
   g_main_loop_run(loop);
 
   gst_element_set_state(pipeline, GST_STATE_NULL);
+#if THUMBNAILS
   nvds_obj_enc_destroy_context(enc_ctx);
+#endif
   gst_object_unref(GST_OBJECT(pipeline));
   g_source_remove(bus_watch_id);
   g_main_loop_unref(loop);
