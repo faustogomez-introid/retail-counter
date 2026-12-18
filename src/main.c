@@ -1,8 +1,10 @@
+
 #include "gst-nvdssr.h"
 #include "gst/gstbin.h"
 #include "gst/gstbuffer.h"
 #include "gst/gstbus.h"
 #include "gst/gstcaps.h"
+#include "gst/gstclock.h"
 #include "gst/gstelement.h"
 #include "gst/gstelementfactory.h"
 #include "gst/gstevent.h"
@@ -18,6 +20,7 @@
 #include "nvds_obj_encode.h"
 #include "nvds_roi_meta.h"
 #include "nvdsmeta.h"
+#include "nvll_osd_struct.h"
 #include <cuda_runtime_api.h>
 #include <glib-unix.h>
 #include <glib/gstdio.h>
@@ -38,6 +41,58 @@
 
 static GHashTable *seen_people[MAX_SOURCES];
 static GstElement *sources[MAX_SOURCES];
+static GHashTable *entry_times[MAX_SOURCES];
+
+int pts[][2] = {{200, 200}, {500, 150}, {600, 400}, {250, 450}};
+int num_pts = 4;
+
+static gboolean is_inside_polygon(gfloat px, gfloat py) {
+  gboolean inside = FALSE;
+  for (int i = 0, j = num_pts - 1; i < num_pts; j = i++) {
+    gfloat xi = (gfloat)pts[i][0], yi = (gfloat)pts[i][1];
+    gfloat xj = (gfloat)pts[j][0], yj = (gfloat)pts[j][1];
+
+    if (((yi > py) != (yj > py)) &&
+        (px < (xj - xi) * (py - yi) / (yj - yi + 1e-6f) + xi)) {
+      inside = !inside;
+    }
+  }
+  return inside;
+}
+
+#define NVDS_USER_POLYGON_DWELL_META                                           \
+  (nvds_get_user_meta_type((gchar *)"NVIDIA.USER.POLYGON_DWELL"))
+
+typedef struct _PolygonPoint {
+  gfloat x;
+  gfloat y;
+} PolygonPoint;
+
+typedef struct PolygonDwellMeta {
+  gboolean is_inside;
+  gdouble dwell_time_sec;
+} PolygonDwellMeta;
+
+static gpointer copy_dwell_meta(gpointer data, gpointer user_data) {
+  NvDsUserMeta *user_meta = (NvDsUserMeta *)data;
+  PolygonDwellMeta *src_meta = (PolygonDwellMeta *)user_meta->user_meta_data;
+  if (!src_meta)
+    return NULL;
+
+  PolygonDwellMeta *dst_meta =
+      (PolygonDwellMeta *)g_malloc(sizeof(struct PolygonDwellMeta));
+  dst_meta->is_inside = src_meta->is_inside;
+  dst_meta->dwell_time_sec = src_meta->dwell_time_sec;
+  return (gpointer)dst_meta;
+}
+
+static void release_dwell_meta(gpointer data, gpointer user_data) {
+  NvDsUserMeta *user_meta = (NvDsUserMeta *)data;
+  if (user_meta->user_meta_data) {
+    g_free(user_meta->user_meta_data);
+    user_meta->user_meta_data = NULL;
+  }
+}
 
 static void cb_sr_done(GstElement *bin, gpointer info_ptr, gpointer user_data,
                        gpointer data) {
@@ -104,6 +159,25 @@ pgie_src_pad_buffer_probe(GstPad *pad, GstPadProbeInfo *info, gpointer data) {
        l_frame = l_frame->next) {
     NvDsFrameMeta *frame_meta = (NvDsFrameMeta *)(l_frame->data);
     guint src = frame_meta->source_id;
+
+    if (src == 0) {
+      NvDsDisplayMeta *display_meta =
+          nvds_acquire_display_meta_from_pool(batch_meta);
+      display_meta->num_lines = num_pts;
+      for (int i = 0; i < num_pts; i++) {
+        int next = (i + 1) % num_pts;
+        NvOSD_LineParams *line = &display_meta->line_params[i];
+        line->x1 = pts[i][0];
+        line->y1 = pts[i][1];
+        line->x2 = pts[next][0];
+        line->y2 = pts[next][1];
+        line->line_width = 3;
+        line->line_color = (NvOSD_ColorParams){0.0, 1.0, 0.0, 1.0};
+      }
+
+      nvds_add_display_meta_to_frame(frame_meta, display_meta);
+    }
+
     for (NvDsMetaList *l_obj = frame_meta->obj_meta_list; l_obj != NULL;
          l_obj = l_obj->next) {
       NvDsObjectMeta *obj = (NvDsObjectMeta *)l_obj->data;
@@ -139,6 +213,51 @@ pgie_src_pad_buffer_probe(GstPad *pad, GstPadProbeInfo *info, gpointer data) {
                                   GSIZE_TO_POINTER(obj->object_id));
           }
         }
+      }
+
+      if (obj->class_id == 0 && src == 0 && obj->unique_component_id == 1 &&
+          obj->object_id != UNTRACKED_OBJECT_ID) {
+        gfloat foot_x = obj->rect_params.left + (obj->rect_params.width * 0.5f);
+        gfloat foot_y = obj->rect_params.top + obj->rect_params.height;
+
+        gboolean inside = is_inside_polygon(foot_x, foot_y);
+        gdouble dwell_sec = 0.0;
+        guint64 obj_id = obj->object_id;
+
+        if (inside) {
+          GstClockTime *start_pts =
+              (GstClockTime *)g_hash_table_lookup(entry_times[src], &obj_id);
+
+          if (!start_pts) {
+            guint64 *key = g_new(guint64, 1);
+            *key = obj_id;
+
+            start_pts = g_new(GstClockTime, 1);
+            *start_pts = frame_meta->buf_pts;
+
+            g_hash_table_insert(entry_times[src], key, start_pts);
+          }
+
+          if (GST_CLOCK_TIME_IS_VALID(frame_meta->buf_pts) &&
+              frame_meta->buf_pts >= *start_pts) {
+            dwell_sec =
+                (gdouble)(frame_meta->buf_pts - *start_pts) / GST_SECOND;
+          }
+        } else {
+          g_hash_table_remove(entry_times[src], &obj_id);
+        }
+
+        NvDsUserMeta *user_meta = nvds_acquire_user_meta_from_pool(batch_meta);
+        PolygonDwellMeta *dwell_meta = g_new0(PolygonDwellMeta, 1);
+        dwell_meta->is_inside = inside;
+        dwell_meta->dwell_time_sec = dwell_sec;
+
+        user_meta->user_meta_data = (gpointer)dwell_meta;
+        user_meta->base_meta.meta_type = NVDS_USER_POLYGON_DWELL_META;
+        user_meta->base_meta.copy_func = copy_dwell_meta;
+        user_meta->base_meta.release_func = release_dwell_meta;
+
+        nvds_add_user_meta_to_obj(obj, user_meta);
       }
     }
   }
@@ -208,6 +327,10 @@ int main(int argc, char *argv[]) {
 
   for (guint i = 0; i < num_sources; i++) {
     seen_people[i] = g_hash_table_new(g_direct_hash, g_direct_equal);
+    /* object_id (guint64 *) -> entry buf_pts (GstClockTime *); both g_new'd,
+     * so the table frees them on remove/destroy */
+    entry_times[i] =
+        g_hash_table_new_full(g_int64_hash, g_int64_equal, g_free, g_free);
     g_print("Source %u: %s\n", i, uris[i]);
   }
   g_print("Muxer resolution: %dx%d\n", MUXER_WIDTH, MUXER_HEIGHT);
@@ -334,6 +457,7 @@ int main(int argc, char *argv[]) {
 
   for (guint i = 0; i < num_sources; i++) {
     g_hash_table_destroy(seen_people[i]);
+    g_hash_table_destroy(entry_times[i]);
     g_free(uris[i]);
   }
 
