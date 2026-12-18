@@ -21,7 +21,7 @@ the assigned task list.
 | 2 | Probe: count people per frame | `deepstream-test1` | done (people + faces, by `unique_component_id`) |
 | 3 | Tracker (`nvtracker`), then a secondary model | `deepstream-test2` | done (NvDCF_perf, 640×384, unique people) |
 | 4 | JPEG thumbnails of new people | `deepstream-image-meta-test` | done (§8; first-crop filter still open) |
-| 5 | Zones (ROIs) + custom metadata (time in zone) | `deepstream-user-metadata-test` | **next** |
+| 5 | Zones (ROIs) + custom metadata (time in zone) | `deepstream-user-metadata-test` | **next** (§11) |
 | 6 | Multiple sources, `nvmultistreamtiler` | `deepstream-test3` | done (1–4 sources, tiled) |
 | 7 | RTSP input (simulated cameras), RTSP output / save to file in H.265 | `deepstream-test3` + test1–3 variants | simulated cameras, reading and event clips (§9) done; continuous recording (§7.4) later |
 | 8 | Graphviz pipeline graphs | `GST_DEBUG_DUMP_DOT_DIR` | |
@@ -1579,3 +1579,131 @@ counts are in the same range as with PeopleNet.
 
 ---
 
+
+## 11. Stage 5 — Zones + custom metadata (time in zone) — **next**
+
+Goal: each camera has a zone (e.g. the checkout). For every tracked person
+the app knows **how long they have been inside it**, carries that number
+**as metadata on the person's object**, and a second probe further down the
+pipeline reads it and draws `person 17 · 42 s` on the box.
+
+Task list item: `deepstream-user-metadata-test` (attaching your own data,
+see "Metadata features" in §1). You write the code; this section is the map.
+
+```
+nvurisrcbin ×2 ─► nvstreammux ─► nvinfer (YOLO) ─► nvtracker ─► nvinfer (faces)
+   ─► [probe A: zone check, WRITE ZoneMeta] ─► tiler ─► nvvideoconvert
+   ─► [probe B: READ ZoneMeta, set label] ─► nvdsosd ─► sink
+```
+
+### 11.1 Concepts
+
+- **Why metadata, not a global variable.** Probe A and probe B run on
+  different elements, possibly in different threads, and at any moment
+  several buffers are in flight between them. A global "seconds in zone"
+  would belong to whichever frame wrote it last. Metadata is attached to
+  *this* buffer's *this* object, so the reader always gets the value that
+  matches the frame it is drawing. The same mechanism later feeds a message
+  broker (`nvmsgconv`) or a logger instead of the OSD.
+- **`NvDsUserMeta`** (`nvdsmeta.h`): a slot for your own data.
+  ```c
+  typedef struct _NvDsUserMeta {
+    NvDsBaseMeta base_meta;   // meta_type, copy_func, release_func, ...
+    void *user_meta_data;     // -> your struct
+  } NvDsUserMeta;
+  ```
+  It can hang off a frame (`nvds_add_user_meta_to_frame`, read from
+  `frame_meta->frame_user_meta_list`) or off an object
+  (`nvds_add_user_meta_to_obj`, read from `obj->obj_user_meta_list`).
+  Time-in-zone belongs to a person, so: **object**.
+- **The three things DeepStream needs from you:**
+  1. **A type ID**, so readers can tell your meta from others in the list:
+     `nvds_get_user_meta_type("RETAIL.ZONE.TIME")` (call it once, keep the
+     value; any unique string).
+  2. **A copy function** `gpointer copy(gpointer data, gpointer user_data)`:
+     `data` is the `NvDsUserMeta *`; return a **new** copy of your struct
+     (`g_new` + `*dst = *src`; not `g_memdup2`, the Jetson has GLib 2.64). DeepStream calls it when metadata is
+     duplicated (e.g. `tee`, `nvstreamdemux`, some converters).
+  3. **A release function** `void release(gpointer data, gpointer user_data)`:
+     `data` is the `NvDsUserMeta *`; free your struct and set
+     `user_meta_data = NULL`. Called when the buffer is done.
+  These two are the classic source of leaks (no release), double frees
+  (copy returns the same pointer) and crashes (release frees something the
+  pool still uses). After the OOM of §9 you know what a slow leak looks like:
+  watch memory while testing this stage too.
+- **The pool.** Don't `malloc` an `NvDsUserMeta`: take one with
+  `nvds_acquire_user_meta_from_pool(batch_meta)`; only *your* struct is
+  allocated by you.
+- **In the zone = feet in the polygon.** Use the bottom-centre of the box
+  (`left + width/2`, `top + height`), not its centre: a person standing
+  next to the zone with their head over it is not inside. Test with
+  point-in-polygon (ray casting, ~10 lines: count how many polygon edges a
+  horizontal ray from the point crosses; odd = inside).
+- **Coordinates.** In probe A (before the tiler) boxes are in the muxer's
+  resolution, **1280×720 per camera**, so define zones in that space. After
+  the tiler the boxes are scaled into the 2-view mosaic; probe B does not
+  care, it only reads your meta.
+- **Time.** Use the frame's timestamp, `frame_meta->buf_pts` (nanoseconds),
+  not the wall clock: it is the time *of that frame*, so the value stays
+  right even if the pipeline is behind.
+- **State vs metadata.** Probe A still needs memory between frames: when did
+  person 17 enter? Keep that in a per-source `GHashTable` (`object_id` →
+  entry `buf_pts`), like `seen_people`. The **metadata** carries the
+  *result* for this frame (`zone_id`, seconds). Remove a person's entry when
+  they leave the zone, so the table does not grow forever.
+
+### 11.2 Steps
+
+1. **Define the zones.** Start hard-coded in `main.c`: one polygon per
+   source, 4–8 points in 1280×720 pixels. Pick the points by pausing a
+   frame of each camera (e.g. a screenshot of the window, or
+   `ffmpeg -i rtsp://…/cam1 -frames:v 1 cam1.png`) and reading pixel
+   coordinates in an image viewer. A config file (`GKeyFile` or YAML via
+   `nvds_yml_parser`) can come later.
+2. **Draw the zones** so you can see them: in probe A, per frame, take an
+   `NvDsDisplayMeta` (`nvds_acquire_display_meta_from_pool`), fill
+   `line_params[]` with the polygon's edges (max 16 per display meta),
+   `nvds_add_display_meta_to_frame`. Check on screen that they land where
+   you expect in both views.
+3. **The struct and its functions:**
+   ```c
+   typedef struct { guint zone_id; gdouble seconds; } ZoneMeta;
+   ```
+   plus `zone_meta_copy` and `zone_meta_release` as in 11.1, and a global
+   `static NvDsMetaType ZONE_META_TYPE` set once in `main`.
+4. **Probe A — writer** (the existing probe on the face `nvinfer`'s src pad
+   is a good place): for each person with an `object_id`, compute the
+   feet point, test it against its source's zone, update the hash table,
+   and if inside: acquire a user meta, `g_new` a `ZoneMeta`, set
+   `user_meta_data`, `base_meta.meta_type`, `copy_func`, `release_func`,
+   then `nvds_add_user_meta_to_obj(obj, um)`.
+5. **Probe B — reader** on `nvdsosd`'s **sink** pad: for each object, walk
+   `obj->obj_user_meta_list`, keep entries whose `base_meta.meta_type ==
+   ZONE_META_TYPE`, and change the label: `obj->text_params.display_text`
+   is a `g_malloc`'d string owned by the meta, so `g_free` it and set a new
+   `g_strdup_printf("person %lu · %.0f s", …)`. Optionally change the box
+   colour (`obj->rect_params.border_color`) while inside the zone.
+6. **Print on exit** (in the EOS path): per source, how many people
+   entered the zone and the longest stay. That is the "counter" part of
+   retail-counter.
+
+### 11.3 What to observe
+
+- **Correctness:** the time starts when the feet cross the line, not the
+  head; it stops/resets when the person leaves; both cameras use their own
+  zone.
+- **Tracker ID switches:** if the tracker gives someone a new ID mid-zone,
+  their time restarts. Note how often it happens; that is a tracker tuning
+  question for later, not a bug in your code.
+- **Memory:** run 10 minutes with the watchdog. Available memory should be
+  flat. If it falls steadily, check `zone_meta_release` and the hash table
+  cleanup.
+- **Compare later:** DeepStream's `nvdsanalytics` element does ROIs, line
+  crossing and direction from a config file. Once yours works, it is worth
+  trying it on the same zone and comparing; doing it by hand first is what
+  teaches the metadata API.
+
+**Done when:** both cameras show their zone; people inside it get
+`person N · S s` on their box, read in probe B from your own `ZoneMeta`;
+the exit summary prints per-camera counts and the longest stay; memory is
+flat over 10 minutes.
