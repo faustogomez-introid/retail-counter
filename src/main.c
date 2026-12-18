@@ -269,7 +269,7 @@ int main(int argc, char *argv[]) {
                66666, "live-source", TRUE, NULL);
 
   g_object_set(G_OBJECT(pgie_people), "config-file-path",
-               "config/pgie_peoplenet_b4.txt", NULL);
+               "config/pgie_yolov5.txt", NULL);
 
   g_object_set(
       G_OBJECT(tracker), "ll-lib-file",

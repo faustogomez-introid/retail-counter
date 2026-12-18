@@ -38,6 +38,9 @@ TensorRT engines are compiled for **one GPU + TensorRT version**. Never copy
 | `retail-counter`, `src/*.o` | The app | `make` |
 | `third_party/l4t-35.2.1/libnvjpeg.so` | L4T R35.2.1 JPEG library, only for DeepStream 6.2 on a newer L4T (see `docs/LEARNING_PLAN.md` §8.2) | downloaded by `make` itself when needed (needs internet, `curl`, `dpkg-deb`) |
 | `thumbs/` | JPEG thumbnails written by the app | running the app |
+| `clips/` | Event clips (Smart Record) written by the app | running the app |
+| `models/yolov5/yolov5s.onnx`, `labels.txt` | YOLOv5s (COCO, 80 classes) as ONNX: IR 8, opset 17, dynamic batch | exported **on a PC** with Docker (`docs/LEARNING_PLAN.md` §10.2), then copied here; cannot be exported on the Jetson |
+| `third_party/DeepStream-Yolo/` | DeepStream-Yolo at commit `2894bab`; its `nvdsinfer_custom_impl_Yolo/libnvdsinfer_custom_impl_Yolo.so` is the YOLO parser | `git clone` + `CUDA_VER=11.4 make -C nvdsinfer_custom_impl_Yolo` (§10.2) |
 | `media/sample-videos/` | Intel test videos (17 `.mp4`) | shallow `git clone` (step 2) |
 | `models/peoplenet/` | PeopleNet ONNX, INT8 calibration, labels | NGC download (step 3) |
 | `models/facenet/` | FaceDetect `.etlt`, INT8 calibration, `labels.txt` | NGC download (step 4) |

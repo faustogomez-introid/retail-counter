@@ -21,13 +21,13 @@ the assigned task list.
 | 2 | Probe: count people per frame | `deepstream-test1` | done (people + faces, by `unique_component_id`) |
 | 3 | Tracker (`nvtracker`), then a secondary model | `deepstream-test2` | done (NvDCF_perf, 640×384, unique people) |
 | 4 | JPEG thumbnails of new people | `deepstream-image-meta-test` | done (§8; first-crop filter still open) |
-| 5 | Zones (ROIs) + custom metadata (time in zone) | `deepstream-user-metadata-test` | |
+| 5 | Zones (ROIs) + custom metadata (time in zone) | `deepstream-user-metadata-test` | **next** |
 | 6 | Multiple sources, `nvmultistreamtiler` | `deepstream-test3` | done (1–4 sources, tiled) |
-| 7 | RTSP input (simulated cameras), RTSP output / save to file in H.265 | `deepstream-test3` + test1–3 variants | simulated cameras and reading done; **next:** event clips (§9), continuous recording (§7.4) later |
+| 7 | RTSP input (simulated cameras), RTSP output / save to file in H.265 | `deepstream-test3` + test1–3 variants | simulated cameras, reading and event clips (§9) done; continuous recording (§7.4) later |
 | 8 | Graphviz pipeline graphs | `GST_DEBUG_DUMP_DOT_DIR` | |
 | 9 | Raw tensor output + custom parsing | `deepstream-infer-tensor-meta-test` | |
 | 10 | PeopleNet → FaceDetect (§4, moved up) | "Programación de pipeline… PeopleNet->FaceDetect" | done |
-| 10b | **Two sources:** YoloV5 → Tracker → FaceDetect → FacialLandmarks (see below) | "Programación de pipeline con dos sources…" | after 3, 6 and 9 |
+| 10b | **Two sources:** YoloV5 → Tracker → FaceDetect → FacialLandmarks (see below) | "Programación de pipeline con dos sources…" | YOLOv5 done (§10); FacialLandmarks after stage 9 |
 | 11 | OpenCV plugin, ONet (MTCNN) as secondary | `deepstream-opencv-test` | |
 | 12 | Pose estimation (ResNet18 / DenseNet) | `deepstream_pose_estimation` | |
 | 13 | Primary → secondary classifier on a fixed ROI | | |
@@ -1206,7 +1206,7 @@ same as without thumbnails.
 
 ---
 
-## 9. Event clips with Smart Record — **next**
+## 9. Event clips with Smart Record — **done**
 
 For each new person on an RTSP camera, save a short MP4 of what happened
 around them: a few seconds **before** they appeared and a few **after**,
@@ -1390,6 +1390,192 @@ path as input is rejected with a clear message.
 
 ---
 
-## Later: Stage 10b — YOLOv5 as the primary
+## 10. Stage 10b — YOLOv5 as the primary — **done**
 
-_To be written._
+Replace PeopleNet with **YOLOv5s** as the primary detector. The rest stays:
+YOLOv5 → tracker → FaceDetect on the person boxes, two RTSP cameras, clips.
+
+```
+nvurisrcbin ×2 ─► nvstreammux ─► nvinfer (YOLOv5s + custom parser) ─► nvtracker ─► nvinfer (FaceDetect) ─► …
+```
+
+### 10.1 Concepts
+
+- **80 classes instead of 3.** YOLOv5s is trained on COCO: `person` is
+  class 0 (as in PeopleNet), then bicycle, car, …, toothbrush
+  (`models/yolov5/labels.txt`). Anything that is not a person has to be
+  filtered out, or the tracker, the OSD, the counts and the clips all pick
+  up chairs and cars.
+- **Why a custom parser.** `nvinfer` only knows how to turn a few network
+  output formats into boxes (DetectNet_v2 like PeopleNet, SSD, …). YOLO's
+  output is different, so `nvinfer` loads a function from a shared library
+  you give it: `custom-lib-path` (the `.so`) + `parse-bbox-func-name` (the
+  function in it). The function receives the raw output tensor and fills a
+  list of `NvDsInferObjectDetectionInfo` (class, confidence, box); `nvinfer`
+  then clusters them and attaches them as the `NvDsObjectMeta` the probe
+  reads. This is the same idea as stage 9 (raw tensors), done by a library.
+- **The output tensor.** DeepStream-Yolo's export appends a small layer to
+  the model, so the ONNX output is already decoded: `batch × 25200 × 6` =
+  for each of 25,200 candidate boxes, `x1 y1 x2 y2 score class`. The parser
+  only drops low scores and scales boxes back to the frame.
+- **A custom engine builder** (`engine-create-func-name`): the same library
+  also builds the TensorRT engine itself (with the dynamic batch handled),
+  instead of `nvinfer`'s default builder.
+- **Letterboxing.** YOLOv5 was trained on images resized **without
+  stretching**, padded with grey bars to 640×640. `maintain-aspect-ratio=1`
+  + `symmetric-padding=1` make `nvinfer` do the same (PeopleNet used
+  stretching: `maintain-aspect-ratio=0`).
+- **Input scaling:** 640×640 RGB, pixels 0–255 → 0–1, like PeopleNet
+  (`net-scale-factor` = 1/255).
+
+### 10.2 Model and parser — **done**
+
+Both are untracked (gitignored), regenerated on each machine.
+
+**ONNX export (on the PC, in Docker: CPU only, nothing installed on the
+host).** In `~/yolo-export`: clones of `ultralytics/yolov5` and
+`marcoslucianops/DeepStream-Yolo` (commit `2894bab`), and the official
+`yolov5s.pt` (v7.0 release).
+
+```bash
+cd ~/yolo-export
+cp DeepStream-Yolo/utils/export_yoloV5.py yolov5/
+# upstream bug at 2894bab: line 31 lacks its ':'
+sed -i 's/^        if isinstance(m, Detect)$/        if isinstance(m, Detect):/' yolov5/export_yoloV5.py
+docker run --rm -v "$PWD":/w -w /w/yolov5 python:3.11 bash -c '
+  export DEBIAN_FRONTEND=noninteractive
+  apt-get update -qq && apt-get install -y -qq libgl1 libglib2.0-0
+  pip install -q torch==2.4.1 torchvision==0.19.1 --index-url https://download.pytorch.org/whl/cpu
+  pip install -q -r requirements.txt onnx onnxslim onnxruntime
+  wget -q https://github.com/ultralytics/yolov5/releases/download/v7.0/yolov5s.pt
+  python export_yoloV5.py -w yolov5s.pt --dynamic --simplify
+  chown -R 1000:1000 /w'
+scp yolov5/yolov5s.onnx yolov5/labels.txt fausto@192.168.1.239:code/retail-counter/models/yolov5/
+```
+
+- **PyTorch 2.4, not the latest:** PyTorch ≥ 2.9 exports with its new
+  "dynamo" exporter by default, whose ONNX TensorRT 8.5 cannot read.
+- `--dynamic`: batch size decided when the engine is built (1–4 here).
+- `--simplify`: folds constants, smaller graph for TensorRT.
+- Result checked: **ONNX IR version 8, opset 17** (the most TensorRT 8.5
+  reads), input `batch×3×640×640`, output `batch×25200×6`, 29 MB.
+
+**Parser library (on the Jetson).**
+
+```bash
+cd ~/code/retail-counter/third_party
+git clone https://github.com/marcoslucianops/DeepStream-Yolo.git
+cd DeepStream-Yolo && git checkout 2894bab
+CUDA_VER=11.4 make -C nvdsinfer_custom_impl_Yolo
+```
+
+`CUDA_VER=11.4` is DeepStream-Yolo's value for DeepStream 6.2 on Jetson.
+Result: `third_party/DeepStream-Yolo/nvdsinfer_custom_impl_Yolo/libnvdsinfer_custom_impl_Yolo.so`,
+exporting `NvDsInferParseYolo` (the parser) and `NvDsInferYoloCudaEngineGet`
+(the engine builder).
+
+**Read the parser:** `third_party/DeepStream-Yolo/nvdsinfer_custom_impl_Yolo/nvdsparsebbox_Yolo.cpp`
+(~130 lines). Follow `NvDsInferParseYolo` → `decodeTensorYolo`: how the
+25200×6 tensor becomes `NvDsInferParseObjectInfo` entries, and where the
+confidence threshold is applied.
+
+### 10.3 Your config: `config/pgie_yolov5.txt`
+
+Write it yourself, starting from `config/pgie_peoplenet_b4.txt`. Paths are
+relative to the config file. A `[...]` header starts a group that lasts until the next header:
+`[property]` holds every key below except the three thresholds, which go
+under `[class-attrs-all]` (keep the layout of the file you copied). A key
+in the wrong group may be ignored without an error. What changes, and what
+to decide:
+
+| Key | PeopleNet | YOLOv5s | Why |
+|---|---|---|---|
+| `onnx-file` | peoplenet ONNX | `../models/yolov5/yolov5s.onnx` | |
+| `labelfile-path` | 3 labels | `../models/yolov5/labels.txt` | 80 COCO names |
+| `model-engine-file` | `..._b4_gpu0_int8.engine` | choose a name (see §10.4) | |
+| `int8-calib-file` | yes | **remove** | no INT8 calibration table for this model |
+| `network-mode` | 1 (INT8) | **2 (FP16)** | INT8 needs a calibration table; FP16 is fast on the NX |
+| `infer-dims` | `3;544;960` | remove (taken from the ONNX: 640×640) | |
+| `num-detected-classes` | 3 | 80 | |
+| `maintain-aspect-ratio` | 0 | 1 | letterbox, as in training |
+| `symmetric-padding` | — | 1 | bars on both sides |
+| `output-blob-names` | two DetectNet outputs | remove | the parser knows its tensor |
+| `custom-lib-path` | — | `../third_party/DeepStream-Yolo/nvdsinfer_custom_impl_Yolo/libnvdsinfer_custom_impl_Yolo.so` | |
+| `parse-bbox-func-name` | — | `NvDsInferParseYolo` | |
+| `engine-create-func-name` | — | `NvDsInferYoloCudaEngineGet` | |
+| `filter-out-class-ids` | `1;2` (bag, face) | `1;2;…;79` | keep only person |
+| `cluster-mode` | 2 | 2 | NMS |
+| `nms-iou-threshold` / `pre-cluster-threshold` / `topk` | 0.5 / 0.4 / 20 | start at 0.45 / 0.25 / 300, then tune | these three go under `[class-attrs-all]` |
+| `batch-size`, `gie-unique-id`, `interval`, `net-scale-factor`, `model-color-format` | | same | |
+
+FaceDetect (`config/sgie_facenet.txt`) needs no change: it runs on
+`gie-unique-id=1` class 0, and `person` is class 0 in COCO too.
+
+### 10.4 Build the engine — **done**
+
+Built ahead of time with `trtexec` (TensorRT's command-line tool), so the
+first app run does not spend half an hour building:
+
+```bash
+cd ~/code/retail-counter/models/yolov5
+/usr/src/tensorrt/bin/trtexec --onnx=yolov5s.onnx --fp16 \
+  --minShapes=input:1x3x640x640 --optShapes=input:4x3x640x640 \
+  --maxShapes=input:4x3x640x640 --memPoolSize=workspace:2048 \
+  --saveEngine=yolov5s_b4_gpu0_fp16.engine
+```
+
+- min/opt/max shapes = batch 1 to 4, tuned for 4 (what `batch-size=4`
+  needs). `workspace:2048` caps TensorRT's scratch memory at 2 GB to keep
+  the NX safe (lowest free memory during the build: 1.9 GB).
+- Took **29 minutes**, with no output while TensorRT timed the layers. Run
+  it with a memory watchdog and watch `tegrastats`.
+- trtexec's benchmark at batch 4: **41 ms per batch**, about 24 batches/s
+  = ~96 frames/s of pure inference. Two cameras at 15 fps need 30.
+- The config points `model-engine-file` at it. If the file is missing or
+  does not match the config, `nvinfer` rebuilds it through
+  `engine-create-func-name` and writes `model_b4_gpu0_fp16.engine` in the
+  current directory instead.
+
+### 10.5 Test from the command line
+
+```bash
+export DISPLAY=:1 XAUTHORITY=/run/user/1000/gdm/Xauthority
+cd ~/code/retail-counter
+gst-launch-1.0 \
+  nvurisrcbin uri=rtsp://192.168.1.126:8554/cam1 latency=200 ! m.sink_0 \
+  nvurisrcbin uri=rtsp://192.168.1.126:8554/cam2 latency=200 ! m.sink_1 \
+  nvstreammux name=m batch-size=2 width=1280 height=720 live-source=1 batched-push-timeout=66666 ! \
+  nvinfer config-file-path=config/pgie_yolov5.txt ! \
+  nvmultistreamtiler rows=1 columns=2 width=1280 height=720 ! \
+  nvvideoconvert ! nvdsosd ! nv3dsink sync=false
+```
+
+Expected: boxes on people only, labelled `person`.
+
+### 10.6 Port it to `main.c`
+
+1. The primary's `config-file-path`: `config/pgie_yolov5.txt` — **done**.
+2. Optional: `obj->class_id == 0` in the probe. Not needed now:
+   `filter-out-class-ids` removes classes 1–79 before the metadata is
+   attached, so the probe (`unique_component_id == 1`) only sees people. It
+   would only guard against a later config change. FaceDetect needs no
+   change (`operate-on-gie-id=1`, `operate-on-class-ids=0`).
+
+### 10.7 What to observe
+
+- **FPS with 2 cameras** vs PeopleNet (YOLOv5s at 640×640 is heavier than
+  PeopleNet INT8). If it cannot keep 15 fps per camera: `interval=1`
+  (infer every other frame, the tracker fills in), or a smaller input
+  (re-export with `-s 512` or `-s 416`).
+- **Memory** with the watchdog: YOLO engine + FaceDetect + tracker + Smart
+  Record.
+- **Detections:** small or distant people that PeopleNet missed (or the
+  reverse); false positives (try `pre-cluster-threshold` 0.25 → 0.4).
+- **Faces** still detected inside YOLO's person boxes.
+
+**Done when:** the app runs on both cameras with YOLOv5s for 2 minutes at
+~15 fps per camera, boxes only on people, IDs and clips as before, and the
+counts are in the same range as with PeopleNet.
+
+---
+
