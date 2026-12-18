@@ -22,8 +22,8 @@ the assigned task list.
 | 3 | Tracker (`nvtracker`), then a secondary model | `deepstream-test2` | done (NvDCF_perf, 640×384, unique people) |
 | 4 | JPEG snapshots of detected objects | `deepstream-image-meta-test` | |
 | 5 | Zones (ROIs) + custom metadata (time in zone) | `deepstream-user-metadata-test` | |
-| 6 | Multiple sources + RTSP input, `nvmultistreamtiler` | `deepstream-test3` | **next** (§6) |
-| 7 | RTSP output / save to file in H.265 (optional) | test1–3 variants | |
+| 6 | Multiple sources, `nvmultistreamtiler` | `deepstream-test3` | done (1–4 sources, tiled) |
+| 7 | RTSP input (simulated cameras), RTSP output / save to file in H.265 | `deepstream-test3` + test1–3 variants | simulated cameras done; **next:** reading (§7.3), then writing (§7.4) |
 | 8 | Graphviz pipeline graphs | `GST_DEBUG_DUMP_DOT_DIR` | |
 | 9 | Raw tensor output + custom parsing | `deepstream-infer-tensor-meta-test` | |
 | 10 | PeopleNet → FaceDetect (§4, moved up) | "Programación de pipeline… PeopleNet->FaceDetect" | done |
@@ -730,10 +730,10 @@ Check `N <= MAX_SOURCES` in `main()` and exit with a message otherwise.
 
 ### 6.5 RTSP input
 
-Nothing extra in the code: `uridecodebin` accepts `rtsp://…` like a file URI.
-For live sources set `nvstreammux` `live-source=1` (and keep `0` when all
-sources are files). Without a camera at hand, the stage is finished with two
-files; RTSP output and recording (stage 7) come later.
+`uridecodebin` accepts `rtsp://…` like a file URI, but live sources need a few
+changes (`live-source`, sink sync, latency, Ctrl+C). That work moved to
+stage 7 (§7), together with RTSP output and recording; stage 6 is finished
+with two files.
 
 **Done when:** `./retail-counter <video1> <video2>` shows both videos side by
 side with boxes and IDs, and prints new people per source with each source's
@@ -745,6 +745,286 @@ own unique total.
 - **IDs** in each half of the window are independent.
 - Run it with 3 or 4 sources (the same videos again) to check the tiler
   layout and the per-source counts.
+
+---
+
+## 7. Stage 7 — RTSP: simulated cameras, reading and writing
+
+Real cameras send their video over the network with RTSP. This stage makes the
+app work with that: first a **simulated camera** to test against, then
+**reading** RTSP in `main.c`, then **writing** the result out (an MP4 file or
+an RTSP stream of our own).
+
+```
+PC (simulated cameras)                  Jetson (retail-counter)
+ffmpeg ─► MediaMTX :8554/cam1 ─┐
+ffmpeg ─► MediaMTX :8554/cam2 ─┴─RTSP─► uridecodebin ×2 ─► nvstreammux ─► … ─► nvdsosd
+                                                                    ─► display | MP4 file | RTSP :8554/ds
+```
+
+### 7.1 Concepts
+
+**RTSP is the remote control, not the video.** Three protocols work together:
+
+| Part | Job | Transport |
+|---|---|---|
+| **RTSP** | Control commands: DESCRIBE, SETUP, PLAY, TEARDOWN (text, HTTP-like) | TCP, port 554 or 8554 |
+| **SDP** | Stream description in the DESCRIBE reply: codec, resolution, clock | inside RTSP |
+| **RTP** + RTCP | The video, in small numbered, timestamped packets; RTCP carries timing and loss reports | UDP (or TCP, interleaved) |
+
+**What `uridecodebin` builds inside.** It picks the chain from the URI scheme;
+both end in a decoded video pad that `cb_newpad` links to `nvstreammux`, so
+nothing after the muxer changes:
+
+```
+file://  filesrc ─► qtdemux ─► h264parse ─► nvv4l2decoder
+rtsp://  rtspsrc ─► rtpjitterbuffer ─► rtph265depay ─► h265parse ─► nvv4l2decoder
+```
+
+`rtpjitterbuffer` holds packets for `latency` ms (2000 by default) to put them
+back in order and even out network jitter.
+
+**File vs. live camera:**
+
+| | File | RTSP (live) |
+|---|---|---|
+| Pace | As fast as the pipeline goes (or file rate if the sink syncs) | Set by the camera; the pipeline must keep up or frames are dropped |
+| Data | Every byte present | UDP can lose or reorder packets (grey blocks until the next keyframe) |
+| Start | Instant | Handshake + jitter buffer: 1–2 s |
+| End | EOS | Never: runs until stopped or the connection drops |
+| Errors | Usually a bug | Normal (camera reboot, network); should reconnect |
+| Seeking | Yes | No |
+
+**Who sets the frame rate.** The camera (server) decides fps, resolution,
+codec and keyframe interval; the client receives what is sent. The client can
+only process *less*: `nvv4l2decoder drop-frame-interval=N` keeps every Nth
+frame, `nvinfer interval=N` skips inference on N frames (the tracker fills in
+the boxes).
+
+### 7.2 Simulated cameras on the PC — **done**
+
+[MediaMTX](https://github.com/bluenviron/mediamtx) (an RTSP server) runs in
+Docker on the PC; inside it, ffmpeg reads a video file in real time and
+publishes it. Each path is one camera: **H.265, 1280×720, 15 fps, no audio,
+looping forever**. Running it on the PC (not the Jetson) means the stream goes
+over the real network, like a camera's.
+
+Files live in `~/rtsp-sim` on the PC, outside the repo (the videos are not
+committed):
+
+```
+~/rtsp-sim/
+├── mediamtx.yml     the two cameras
+├── run.sh           starts the server in the foreground (Ctrl+C to stop)
+└── videos/          people-detection.mp4, store-aisle-detection.mp4 (scp'd from the Jetson)
+```
+
+`mediamtx.yml`:
+
+```yaml
+paths:
+  cam1:
+    runOnInit: >-
+      ffmpeg -hide_banner -loglevel warning -re -stream_loop -1
+      -i /videos/people-detection.mp4
+      -vf fps=15,scale=1280:720 -c:v libx265 -preset ultrafast -tune zerolatency
+      -g 15 -pix_fmt yuv420p -an
+      -f rtsp rtsp://localhost:$RTSP_PORT/$MTX_PATH
+    runOnInitRestart: yes
+  cam2:   # same, with /videos/store-aisle-detection.mp4
+```
+
+| ffmpeg flag | Why |
+|---|---|
+| `-re` | Read at the file's real speed: this is what makes it "live" |
+| `-stream_loop -1` | Loop forever; timestamps keep increasing, so the app sees one endless stream |
+| `-vf fps=15,scale=1280:720` | 15 fps, 720p, like a typical analytics camera (the sources are 12 fps 768×432 and 59.94 fps 720×404) |
+| `-c:v libx265 -preset ultrafast` | H.265 on the PC's CPU (~6 % per stream) |
+| `-tune zerolatency` | No B-frames or lookahead: frames leave as soon as they are encoded |
+| `-g 15` | A keyframe every second: quick start for a new client, quick recovery after loss |
+| `-an` | Drop the AAC audio (the app ignores it anyway) |
+
+`runOnInitRestart: yes` restarts ffmpeg if it ever exits.
+
+Start and stop:
+
+```bash
+~/rtsp-sim/run.sh               # foreground, or:
+docker run -d --rm --name rtsp-sim --network host \
+  -v ~/rtsp-sim/mediamtx.yml:/mediamtx.yml:ro -v ~/rtsp-sim/videos:/videos:ro \
+  bluenviron/mediamtx:latest-ffmpeg
+docker stop rtsp-sim
+```
+
+Streams: `rtsp://192.168.1.126:8554/cam1` and `/cam2` (the PC's wired
+address). Check from the Jetson:
+
+```bash
+gst-launch-1.0 -v uridecodebin uri=rtsp://192.168.1.126:8554/cam1 ! nvvideoconvert ! \
+  fpsdisplaysink video-sink=fakesink text-overlay=false
+```
+
+Verified: caps `video/x-h265 … width=1280, height=720, framerate=15/1` and an
+average of ~15 fps on both cameras.
+
+### 7.3 Reading: RTSP input in `main.c` — **next**
+
+Reading already works without changes: `main.c` passes a valid URI through
+untouched, and `uridecodebin` handles `rtsp://`. Run it as it is first, to
+compare before and after:
+
+```bash
+./retail-counter rtsp://192.168.1.126:8554/cam1 rtsp://192.168.1.126:8554/cam2
+```
+
+Then the changes:
+
+**1. `live-source` from the URIs** (now hardcoded to 0). Also set
+`batched-push-timeout` to one frame interval (NVIDIA's recommendation: 1/fps;
+66 ms at 15 fps). The current 40 ms is shorter than the gap between camera
+frames, so batches would often go out with only one camera's frame.
+
+```c
+gboolean live = FALSE;
+for (guint i = 0; i < num_sources; i++)
+  if (g_str_has_prefix(uris[i], "rtsp://"))
+    live = TRUE;
+
+g_object_set(G_OBJECT(streammux), ..., "live-source", live,
+             "batched-push-timeout", live ? 66666 : 40000, NULL);
+```
+
+**2. `sync=FALSE` on the display sink when live.** A syncing sink holds each
+frame until its timestamp is due; live frames already arrive late (network +
+jitter buffer), so they are shown late or dropped as "too late".
+
+```c
+if (live)
+  g_object_set(G_OBJECT(sink), "sync", FALSE, NULL);
+```
+
+**3. Lower the RTSP latency** (2000 ms by default). `uridecodebin` emits
+`source-setup` with the source element it created; only `rtspsrc` has a
+`latency` property, so files are skipped:
+
+```c
+static void cb_source_setup(GstElement *bin, GstElement *source, gpointer data) {
+  if (g_object_class_find_property(G_OBJECT_GET_CLASS(source), "latency"))
+    g_object_set(G_OBJECT(source), "latency", 200, NULL);   /* ms */
+}
+
+/* next to the pad-added connect, for each source */
+g_signal_connect(G_OBJECT(src), "source-setup", G_CALLBACK(cb_source_setup), NULL);
+```
+
+**4. Stop cleanly with Ctrl+C.** A live stream never sends EOS, and Ctrl+C
+kills the process without cleanup. Catch SIGINT and send EOS to the pipeline;
+`bus_call` then quits as it does at the end of a file. Print each source's
+final total after the loop. (Stage 7.4's MP4 output depends on this.)
+
+```c
+#include <glib-unix.h>
+
+static gboolean on_sigint(gpointer data) {
+  g_print("\nCtrl+C: stopping\n");
+  gst_element_send_event(GST_ELEMENT(data), gst_event_new_eos());
+  return G_SOURCE_REMOVE;
+}
+
+/* before g_main_loop_run */
+g_unix_signal_add(SIGINT, on_sigint, pipeline);
+```
+
+**5. Cosmetic:** `Playing URI: argv[1]` prints only the first source.
+
+**Later — reconnecting.** `bus_call` quits on any error, so if one camera
+drops, both stop (try it: `docker stop rtsp-sim` while the app runs). The fix
+is DeepStream's `nvurisrcbin` instead of `uridecodebin`, with
+`rtsp-reconnect-interval`.
+
+**Done when:** the app runs on both simulated cameras with boxes ~0.2 s behind
+real time, runs past the end of the clips without stopping, and Ctrl+C prints
+the per-source totals and exits without errors. Running it with two files
+still works as in §6.
+
+### 7.4 Writing: save to file / stream out over RTSP
+
+After `nvdsosd`, the frames (with boxes drawn) are encoded to H.265 with the
+Jetson's hardware encoder and either saved or served:
+
+```
+nvdsosd ─► nvvideoconvert ─► nvv4l2h265enc ─┬─► h265parse ─► qtmux ─► filesink out.mp4
+                                            └─► rtph265pay ─► udpsink 127.0.0.1:5400
+                                                     ▲ read by the app's RTSP server ─► rtsp://<jetson>:8554/ds
+```
+
+**Test the file branch from the command line first.** `-e` makes Ctrl+C send
+EOS, which `qtmux` needs to write the MP4 index; without it the file does not
+play.
+
+```bash
+gst-launch-1.0 -e uridecodebin uri=rtsp://192.168.1.126:8554/cam1 ! m.sink_0 \
+  nvstreammux name=m batch-size=1 width=1280 height=720 live-source=1 ! \
+  nvinfer config-file-path=config/pgie_peoplenet_b4.txt ! nvvideoconvert ! nvdsosd ! \
+  nvvideoconvert ! nvv4l2h265enc bitrate=4000000 ! h265parse ! qtmux ! filesink location=/tmp/out.mp4
+```
+
+**In `main.c`: an output bin.** Keep the choice of output in one function in a
+new `src/output.c` that returns a `GstBin` with one ghost `sink` pad, so
+`main.c` links `nvosd → output` the same way for every mode:
+
+```c
+/* output.h */
+typedef enum { OUT_DISPLAY, OUT_FILE, OUT_RTSP } OutputMode;
+GstElement *output_bin_new(OutputMode mode, const gchar *arg);   /* arg: file path */
+
+/* output.c, end of output_bin_new: expose the first element's sink pad */
+GstPad *target = gst_element_get_static_pad(first, "sink");
+gst_element_add_pad(bin, gst_ghost_pad_new("sink", target));
+gst_object_unref(target);
+```
+
+- **Display:** the current `nv3dsink` moves in here.
+- **File:** `nvvideoconvert ! nvv4l2h265enc ! h265parse ! qtmux ! filesink`.
+- **RTSP:** `nvvideoconvert ! nvv4l2h265enc insert-sps-pps=1 iframeinterval=15
+  ! rtph265pay ! udpsink host=127.0.0.1 port=5400 sync=0 async=0`, plus a
+  `GstRTSPServer` that re-serves that UDP stream:
+
+```c
+GstRTSPServer *server = gst_rtsp_server_new();
+g_object_set(server, "service", "8554", NULL);
+GstRTSPMediaFactory *factory = gst_rtsp_media_factory_new();
+gst_rtsp_media_factory_set_launch(factory,
+    "( udpsrc name=pay0 port=5400 caps=\"application/x-rtp, media=video, "
+    "clock-rate=90000, encoding-name=H265, payload=96\" )");
+gst_rtsp_media_factory_set_shared(factory, TRUE);
+gst_rtsp_mount_points_add_factory(gst_rtsp_server_get_mount_points(server), "/ds", factory);
+gst_rtsp_server_attach(server, NULL);   /* runs in the app's GMainLoop */
+```
+
+- **Command line:** a `--out display|file:<path>|rtsp` option, display by default.
+- **Makefile:** add `gstreamer-rtsp-server-1.0` to both `pkg-config` lines
+  (`main.c` already includes the header, but the library is not linked yet).
+
+`insert-sps-pps=1` repeats the codec headers before every keyframe, so a client
+that connects mid-stream can start decoding.
+
+**Done when:** `--out file:/tmp/out.mp4` + Ctrl+C gives an MP4 that plays on
+the PC with boxes drawn; `--out rtsp` can be watched in VLC on the PC at
+`rtsp://192.168.1.239:8554/ds` while the app reads the two simulated cameras.
+
+### 7.5 What to observe
+
+- **Delay:** time from starting the app to the first frame, and how far the
+  boxes lag the video, with `latency` 2000 vs 200.
+- **Loop point:** the tracker gives the same people new IDs when a clip
+  restarts, so unique totals keep growing.
+- **Camera loss:** `docker stop rtsp-sim` while running; the app gets an
+  error, not EOS.
+- **End-to-end delay of the output:** VLC adds its own buffer (~1 s by
+  default; lower it with `--network-caching=200`).
+- **Encoder load:** `tegrastats` shows the hardware encoder (`NVENC`) busy
+  while the GPU load stays the same.
 
 ---
 
