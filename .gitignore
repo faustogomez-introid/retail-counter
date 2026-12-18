@@ -17,3 +17,9 @@ models/
 
 # Intel sample videos (shallow clone, CC-BY 4.0; see docs/LEARNING_PLAN.md)
 media/sample-videos/
+
+# JPEG library fix for DeepStream 6.2 on newer L4T (downloaded by make; NVIDIA licence)
+third_party/
+
+# thumbnails written by the app
+thumbs/

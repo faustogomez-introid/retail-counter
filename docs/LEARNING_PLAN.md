@@ -20,10 +20,10 @@ the assigned task list.
 | 1 | **Inference + OSD** with PeopleNet | `deepstream-test1` + "engines, config, NvInfer… PeopleNet" | done |
 | 2 | Probe: count people per frame | `deepstream-test1` | done (people + faces, by `unique_component_id`) |
 | 3 | Tracker (`nvtracker`), then a secondary model | `deepstream-test2` | done (NvDCF_perf, 640×384, unique people) |
-| 4 | JPEG snapshots of detected objects | `deepstream-image-meta-test` | |
+| 4 | JPEG thumbnails of new people | `deepstream-image-meta-test` | **next** (§8) |
 | 5 | Zones (ROIs) + custom metadata (time in zone) | `deepstream-user-metadata-test` | |
 | 6 | Multiple sources, `nvmultistreamtiler` | `deepstream-test3` | done (1–4 sources, tiled) |
-| 7 | RTSP input (simulated cameras), RTSP output / save to file in H.265 | `deepstream-test3` + test1–3 variants | simulated cameras done; **next:** reading (§7.3), then writing (§7.4) |
+| 7 | RTSP input (simulated cameras), RTSP output / save to file in H.265 | `deepstream-test3` + test1–3 variants | simulated cameras and reading done; event clips (§9) come before continuous recording (§7.4) |
 | 8 | Graphviz pipeline graphs | `GST_DEBUG_DUMP_DOT_DIR` | |
 | 9 | Raw tensor output + custom parsing | `deepstream-infer-tensor-meta-test` | |
 | 10 | PeopleNet → FaceDetect (§4, moved up) | "Programación de pipeline… PeopleNet->FaceDetect" | done |
@@ -867,7 +867,7 @@ gst-launch-1.0 -v uridecodebin uri=rtsp://192.168.1.126:8554/cam1 ! nvvideoconve
 Verified: caps `video/x-h265 … width=1280, height=720, framerate=15/1` and an
 average of ~15 fps on both cameras.
 
-### 7.3 Reading: RTSP input in `main.c` — **next**
+### 7.3 Reading: RTSP input in `main.c` — **done**
 
 Reading already works without changes: `main.c` passes a valid URI through
 untouched, and `uridecodebin` handles `rtsp://`. Run it as it is first, to
@@ -949,6 +949,11 @@ still works as in §6.
 
 ### 7.4 Writing: save to file / stream out over RTSP
 
+_Later, and mainly as a debugging tool._ Recording everything fills the disk
+(~0.5–0.9 GB per camera per hour at 720p H.265, against ~32 GB free) and is
+an NVR's job, not this app's. Event evidence comes first: thumbnails (§8),
+then event clips (§9).
+
 After `nvdsosd`, the frames (with boxes drawn) are encoded to H.265 with the
 Jetson's hardware encoder and either saved or served:
 
@@ -1028,6 +1033,187 @@ the PC with boxes drawn; `--out rtsp` can be watched in VLC on the PC at
 
 ---
 
-## Next: Stage 10b — YOLOv5 as the primary
+## 8. Stage 4 — Thumbnails of new people (`nvds_obj_encode`) — **next**
+
+When the tracker gives a person a new ID, save a JPEG of that person's box:
+`thumbs/src0_id17.jpg`. The trigger is the "new person" event the probe already
+prints. This is the first piece of event evidence; event clips (§9) come next,
+with the same `object_id` in their names to link the two.
+
+### 8.1 Concepts
+
+- **A library, not an element.** The encoder (`libnvds_batch_jpegenc`,
+  header `nvds_obj_encode.h`) is called from our own probe, on the FaceDetect
+  `src` pad. That is before the tiler and before `nvdsosd`, so each crop comes
+  from its camera's own frame, with no boxes drawn on it. The JPEG encoding
+  runs on the Jetson's hardware JPEG engine, not the CPU.
+- **`NvDsObjEncUsrArgs` is not metadata.** It is a plain struct of
+  *arguments* ("user args") for one encode: what to do with the result
+  (`saveImg`, `attachUsrMeta`), file name, quality, scaling, crop or whole
+  frame (`isFrame`). Filling it in does nothing by itself.
+- **Who writes the file.** `nvds_obj_enc_process()` only *queues* the job and
+  returns at once (non-blocking). `nvds_obj_enc_finish()` waits for all
+  queued jobs; the library then writes each JPEG to `fileNameImg`, relative to
+  the directory the app runs from. With an empty `fileNameImg` it invents
+  `frame_stream_object_TYPE_WxH.jpg`.
+- **`saveImg` vs `attachUsrMeta`.** `saveImg` writes a file.
+  `attachUsrMeta` attaches the JPEG bytes to the object's
+  `obj_user_meta_list` (type `NVDS_CROP_IMAGE_META`) for a later probe to read,
+  e.g. to send them over the network. For files only, `saveImg` is enough.
+- **The frame's pixels.** The probe sees a `GstBuffer`; mapping it gives an
+  `NvBufSurface *`, the batch of frames in GPU memory, which is what the
+  encoder crops from.
+- **`snprintf`** builds the file name into the fixed-size
+  `fileNameImg[FILE_NAME_SIZE]` array without overflowing it.
+
+### 8.2 Header and Makefile
+
+`nvds_obj_encode.h` uses `NvBufSurface` without including its header, so
+include `nvbufsurface.h` first (and `stdio.h` for `snprintf`):
+
+```c
+#include "nvbufsurface.h"
+#include "nvds_obj_encode.h"
+#include <stdio.h>
+```
+
+Link the library, in the `Makefile`:
+
+```make
+LIBS += -L$(NVDS_LIB) -lnvdsgst_meta -lnvds_meta -lnvds_yml_parser -lnvds_batch_jpegenc
+```
+
+**On this board: the JPEG library mismatch (fixed in the Makefile).** The
+first run crashed:
+
+```
+JPEG parameter struct mismatch: library thinks size is 720, caller expects 728
+Segmentation fault (core dumped)
+```
+
+`nvds_obj_enc` passes the encoding to NVIDIA's `libnvjpeg.so`, which belongs
+to L4T, not DeepStream. DeepStream 6.2 was built for L4T R35.2.1 (JetPack
+5.1); this board has R35.3.1 (JetPack 5.1.1), whose `libnvjpeg` uses a
+720-byte `jpeg_compress_struct` (checked by compiling against
+`/usr/src/jetson_multimedia_api/include/libjpeg-8b`), while DeepStream's
+encoder was compiled expecting 728. The library refuses the call and the
+error handling crashes.
+
+The proper fix is JetPack 5.1.2 + DeepStream 6.3 (a matched pair). Instead,
+the `Makefile` does this automatically, only for DeepStream 6.2 on an L4T
+other than R35.2.1:
+
+1. Downloads R35.2.1's `nvidia-l4t-multimedia` package from NVIDIA's apt
+   server and copies only `libnvjpeg.so` to `third_party/l4t-35.2.1/`
+   (gitignored: NVIDIA licence). Nothing is installed.
+2. Links the app with `-rpath '$ORIGIN/third_party/l4t-35.2.1'` as a
+   `DT_RPATH` (`--disable-new-dtags`), so it is searched before the system's
+   `tegra/libnvjpeg.so`, also for the library DeepStream's encoder loads with
+   `dlopen`, and from any working directory.
+
+Check: `readelf -d retail-counter | grep RPATH` lists the folder, and
+`LD_DEBUG=files ./retail-counter … 2>&1 | grep libnvjpeg` shows it loaded
+from `third_party/`. On any other machine (another L4T, DeepStream 6.3+, x86)
+the Makefile skips all of this.
+
+### 8.3 Encoder context in `main()`
+
+Create one context for the whole run, pass it to the probe as `data`, and
+create the output directory (the encoder does not):
+
+```c
+NvDsObjEncCtxHandle enc_ctx = nvds_obj_enc_create_context(0);   /* GPU 0 */
+if (!enc_ctx) {
+  g_printerr("Could not create the JPEG encoder context.\n");
+  return -1;
+}
+g_mkdir_with_parents("thumbs", 0755);
+
+gst_pad_add_probe(inf_pad, GST_PAD_PROBE_TYPE_BUFFER,
+                  pgie_src_pad_buffer_probe, enc_ctx, NULL);   /* was NULL */
+```
+
+After the main loop, once the pipeline is in `GST_STATE_NULL`:
+
+```c
+nvds_obj_enc_destroy_context(enc_ctx);
+```
+
+### 8.4 The probe
+
+Map the buffer once per batch, queue one encode per new person, finish once
+per batch, unmap:
+
+```c
+static GstPadProbeReturn
+pgie_src_pad_buffer_probe(GstPad *pad, GstPadProbeInfo *info, gpointer data) {
+  NvDsObjEncCtxHandle enc_ctx = (NvDsObjEncCtxHandle)data;
+  GstBuffer *buf = (GstBuffer *)info->data;
+  NvDsBatchMeta *batch_meta = gst_buffer_get_nvds_batch_meta(buf);
+
+  GstMapInfo inmap = GST_MAP_INFO_INIT;
+  if (!gst_buffer_map(buf, &inmap, GST_MAP_READ))
+    return GST_PAD_PROBE_OK;
+  NvBufSurface *surface = (NvBufSurface *)inmap.data;
+  gboolean queued = FALSE;
+
+  /* ... frame and object loops as now; for a new tracked person: */
+          NvDsObjEncUsrArgs user_data = {0};
+          user_data.saveImg = TRUE;
+          user_data.quality = 85;
+          snprintf(user_data.fileNameImg, sizeof(user_data.fileNameImg),
+                   "thumbs/src%u_id%" G_GUINT64_FORMAT ".jpg", src,
+                   obj->object_id);
+          nvds_obj_enc_process(enc_ctx, &user_data, surface, obj, frame_meta);
+          queued = TRUE;
+  /* ... end of loops */
+
+  if (queued)
+    nvds_obj_enc_finish(enc_ctx);   /* the JPEGs are written here */
+  gst_buffer_unmap(buf, &inmap);
+  return GST_PAD_PROBE_OK;
+}
+```
+
+### 8.5 Test
+
+```bash
+cd ~/code/retail-counter && make && rm -rf thumbs
+./retail-counter rtsp://192.168.1.126:8554/cam1 rtsp://192.168.1.126:8554/cam2
+# Ctrl+C after a while, then
+ls thumbs | head; ls thumbs | wc -l
+```
+
+Copy a few to the PC to look at them:
+`scp 'fausto@192.168.1.239:code/retail-counter/thumbs/*.jpg' /tmp/`.
+
+**Done when:** each `new person id=N` line on the console has a matching
+`thumbs/srcS_idN.jpg` showing that person, and the run's frame rate is the
+same as without thumbnails.
+
+### 8.6 What to observe
+
+- **Duplicate people.** Two thumbnails of the same person = the tracker lost
+  them and gave a new ID; the thumbnails make tracker errors visible.
+- **Bad first crops.** A new ID often appears when the person is entering at
+  the frame edge, half visible or tiny. Improvement: keep a second set,
+  `saved[src]`, and save an ID's thumbnail the first time its box is big
+  enough (e.g. height ≥ 100 px, confidence ≥ 0.5), instead of on its first
+  frame.
+- **Looping test clips.** Every loop of the simulated cameras brings new IDs,
+  so new thumbnails; `rm -rf thumbs` between runs.
+- **`.gitignore`:** add `thumbs/` so the images are never committed.
+
+---
+
+## 9. Event clips (Smart Record) — after stage 4
+
+_To be written._ A clip of a few seconds before and after each new person,
+saved with DeepStream Smart Record from `nvurisrcbin` (which also brings RTSP
+reconnect), named like the thumbnail: `clips/src0_id17.mp4`.
+
+---
+
+## Later: Stage 10b — YOLOv5 as the primary
 
 _To be written._

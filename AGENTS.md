@@ -25,8 +25,9 @@ TensorRT engines are compiled for **one GPU + TensorRT version**. Never copy
   the names the configs already use (listed below).
 - Steps are idempotent: skip a step when its output already exists, unless
   asked to rebuild.
-- The board's fan has been faulty (0 RPM). Before and after engine builds,
-  check temperatures and stop if CPU/GPU exceed ~85 °C:
+- The board's fan was faulty (0 RPM) until December 2026 and has been
+  repaired. Still check temperatures before and after engine builds, and stop
+  if CPU/GPU exceed ~85 °C:
   `for z in /sys/class/thermal/thermal_zone*; do echo "$(cat $z/type) $(( $(cat $z/temp)/1000 ))"; done`
 - No passwordless `sudo`. Nothing here needs it.
 
@@ -35,6 +36,8 @@ TensorRT engines are compiled for **one GPU + TensorRT version**. Never copy
 | Path | What | How it is produced |
 |---|---|---|
 | `retail-counter`, `src/*.o` | The app | `make` |
+| `third_party/l4t-35.2.1/libnvjpeg.so` | L4T R35.2.1 JPEG library, only for DeepStream 6.2 on a newer L4T (see `docs/LEARNING_PLAN.md` §8.2) | downloaded by `make` itself when needed (needs internet, `curl`, `dpkg-deb`) |
+| `thumbs/` | JPEG thumbnails written by the app | running the app |
 | `media/sample-videos/` | Intel test videos (17 `.mp4`) | shallow `git clone` (step 2) |
 | `models/peoplenet/` | PeopleNet ONNX, INT8 calibration, labels | NGC download (step 3) |
 | `models/facenet/` | FaceDetect `.etlt`, INT8 calibration, `labels.txt` | NGC download (step 4) |
@@ -180,9 +183,16 @@ engine on the app's first run from `tlt-encoded-model` + `tlt-model-key` in
 
 ## Step 7 — build and verify
 
+The `Makefile` finds DeepStream and CUDA through the
+`/opt/nvidia/deepstream/deepstream` and `/usr/local/cuda` symlinks and adds
+`-DPLATFORM_TEGRA` only on aarch64. On DeepStream 6.2 with an L4T other than
+R35.2.1 it also downloads `third_party/l4t-35.2.1/libnvjpeg.so` (one-time,
+about 8 MB) and links the app to it; this is expected, not an error.
+
 ```bash
 cd ~/code/retail-counter
 make
+readelf -d retail-counter | grep -i rpath   # on this board: $ORIGIN/third_party/l4t-35.2.1 first
 
 # every engine named in a config exists
 for f in $(grep -h '^model-engine-file=' config/*.txt | cut -d= -f2); do
