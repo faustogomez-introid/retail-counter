@@ -16,8 +16,6 @@
 #include "gst/gststructure.h"
 #include "gst/gstutils.h"
 #include "gstnvdsmeta.h"
-#include "nvbufsurface.h"
-#include "nvds_obj_encode.h"
 #include "nvds_roi_meta.h"
 #include "nvdsmeta.h"
 #include "nvll_osd_struct.h"
@@ -34,26 +32,53 @@
 #define CLIP_BEFORE_S 5
 #define CLIP_AFTER_S 10
 
-/* JPEG thumbnails of new people (nvds_obj_enc). Disabled: together with
- * Smart Record it used up 3-4 GB of memory in seconds and froze the Jetson
- * (see docs/LEARNING_PLAN.md, section 9). Set to 1 to turn them back on. */
-#define THUMBNAILS 0
+typedef struct {
+  guint id;
+  guint source_id;
+  const char *name;
+  guint num_points;
+  gint pts[8][2];
+} Zone;
+
+static Zone zones[] = {
+    {.id = 1,
+     .source_id = 0,
+     .name = "left door",
+     .num_points = 4,
+     .pts = {{130, 340}, {100, 500}, {180, 510}, {180, 330}}},
+    {.id = 2,
+     .source_id = 0,
+     .name = "right door",
+     .num_points = 4,
+     .pts = {{1100, 340}, {1100, 500}, {1200, 510}, {1200, 330}}},
+    /* TODO: placeholder points, tune for camera 1 */
+    {.id = 3,
+     .source_id = 1,
+     .name = "left aisle",
+     .num_points = 5,
+     /* old left edge is the new right edge; left side clipped at x = 0 */
+     .pts = {{530, 100}, {360, 719}, {0, 719}, {0, 623}, {380, 100}}},
+    {.id = 4,
+     .source_id = 1,
+     .name = "right aisle",
+     .num_points = 4,
+     .pts = {{600, 100}, {670, 719}, {1100, 719}, {750, 100}}}};
+
+static const guint num_zones = G_N_ELEMENTS(zones);
 
 static GHashTable *seen_people[MAX_SOURCES];
 static GstElement *sources[MAX_SOURCES];
-static GHashTable *entry_times[MAX_SOURCES];
+/* one table per zone, same order as zones[]: object_id -> entry buf_pts */
+static GHashTable *entry_times[G_N_ELEMENTS(zones)];
 
-int pts[][2] = {{200, 200}, {500, 150}, {600, 400}, {250, 450}};
-int num_pts = 4;
-
-static gboolean is_inside_polygon(gfloat px, gfloat py) {
+static gboolean is_inside_polygon(const Zone *zone, gfloat px, gfloat py) {
   gboolean inside = FALSE;
-  for (int i = 0, j = num_pts - 1; i < num_pts; j = i++) {
-    gfloat xi = (gfloat)pts[i][0], yi = (gfloat)pts[i][1];
-    gfloat xj = (gfloat)pts[j][0], yj = (gfloat)pts[j][1];
+  for (int i = 0, j = zone->num_points - 1; i < zone->num_points; j = i++) {
+    gfloat xi = (gfloat)zone->pts[i][0], yi = (gfloat)zone->pts[i][1];
+    gfloat xj = (gfloat)zone->pts[j][0], yj = (gfloat)zone->pts[j][1];
 
     if (((yi > py) != (yj > py)) &&
-        (px < (xj - xi) * (py - yi) / (yj - yi + 1e-6f) + xi)) {
+        (px < (xj - xi) * (py - yi) / (yj - yi) + xi)) {
       inside = !inside;
     }
   }
@@ -142,117 +167,206 @@ static gboolean on_sigint(gpointer data) {
 }
 
 static GstPadProbeReturn
-pgie_src_pad_buffer_probe(GstPad *pad, GstPadProbeInfo *info, gpointer data) {
+osd_sink_pad_buffer_probe(GstPad *pad, GstPadProbeInfo *info, gpointer data) {
   GstBuffer *buf = (GstBuffer *)info->data;
   NvDsBatchMeta *batch_meta = gst_buffer_get_nvds_batch_meta(buf);
 
-#if THUMBNAILS
-  NvDsObjEncCtxHandle enc_ctx = (NvDsObjEncCtxHandle)data;
-  GstMapInfo inmap = GST_MAP_INFO_INIT;
-  if (!gst_buffer_map(buf, &inmap, GST_MAP_READ))
-    return GST_PAD_PROBE_OK;
-  NvBufSurface *surface = (NvBufSurface *)inmap.data;
-  gboolean queued = FALSE;
-#endif
+  for (NvDsMetaList *l_frame = batch_meta->frame_meta_list; l_frame != NULL;
+       l_frame = l_frame->next) {
+    NvDsFrameMeta *frame_meta = (NvDsFrameMeta *)(l_frame->data);
+
+    for (NvDsMetaList *l_obj = frame_meta->obj_meta_list; l_obj != NULL;
+         l_obj = l_obj->next) {
+      NvDsObjectMeta *obj_meta = (NvDsObjectMeta *)(l_obj->data);
+
+      /* Loop through the object's user metadata list */
+      for (NvDsMetaList *l_user = obj_meta->obj_user_meta_list; l_user != NULL;
+           l_user = l_user->next) {
+        NvDsUserMeta *user_meta = (NvDsUserMeta *)(l_user->data);
+
+        if (user_meta->base_meta.meta_type == NVDS_USER_POLYGON_DWELL_META) {
+          PolygonDwellMeta *dwell_meta =
+              (PolygonDwellMeta *)user_meta->user_meta_data;
+
+          if (dwell_meta->is_inside) {
+            g_free(obj_meta->text_params.display_text);
+            obj_meta->text_params.display_text = g_strdup_printf(
+                "ID:%" G_GUINT64_FORMAT " | %.1fs", obj_meta->object_id,
+                dwell_meta->dwell_time_sec);
+            obj_meta->rect_params.border_color =
+                (NvOSD_ColorParams){1.0, 0.0, 0.0, 1.0};
+          }
+        }
+      }
+    }
+  }
+  return GST_PAD_PROBE_OK;
+}
+
+static NvOSD_LineParams *next_line(NvDsDisplayMeta **dm, NvDsFrameMeta *frame,
+                                   NvDsBatchMeta *batch) {
+  if ((*dm)->num_lines == MAX_ELEMENTS_IN_DISPLAY_META) {
+    nvds_add_display_meta_to_frame(frame, *dm);
+    *dm = nvds_acquire_display_meta_from_pool(batch);
+  }
+  return &(*dm)->line_params[(*dm)->num_lines++];
+}
+
+static NvOSD_CircleParams *
+next_circle(NvDsDisplayMeta **dm, NvDsFrameMeta *frame, NvDsBatchMeta *batch) {
+  if ((*dm)->num_circles == MAX_ELEMENTS_IN_DISPLAY_META) {
+    nvds_add_display_meta_to_frame(frame, *dm);
+    *dm = nvds_acquire_display_meta_from_pool(batch);
+  }
+  return &(*dm)->circle_params[(*dm)->num_circles++];
+}
+
+static NvOSD_TextParams *next_label(NvDsDisplayMeta **dm, NvDsFrameMeta *frame,
+                                    NvDsBatchMeta *batch) {
+  if ((*dm)->num_labels == MAX_ELEMENTS_IN_DISPLAY_META) {
+    nvds_add_display_meta_to_frame(frame, *dm);
+    *dm = nvds_acquire_display_meta_from_pool(batch);
+  }
+  return &(*dm)->text_params[(*dm)->num_labels++];
+}
+
+static void draw_zones(NvDsDisplayMeta **dm, NvDsFrameMeta *frame,
+                       NvDsBatchMeta *batch) {
+  for (guint z = 0; z < num_zones; z++) {
+    const Zone *zone = &zones[z];
+    if (zone->source_id != frame->source_id)
+      continue;
+    for (guint i = 0; i < zone->num_points; i++) {
+      guint next = (i + 1) % zone->num_points;
+      NvOSD_LineParams *line = next_line(dm, frame, batch);
+      line->x1 = zone->pts[i][0];
+      line->y1 = zone->pts[i][1];
+      line->x2 = zone->pts[next][0];
+      line->y2 = zone->pts[next][1];
+      line->line_width = 3;
+      line->line_color = (NvOSD_ColorParams){0.0, 1.0, 0.0, 1.0};
+    }
+    NvOSD_TextParams *label = next_label(dm, frame, batch);
+    label->display_text = g_strdup(zone->name);
+    label->x_offset = zone->pts[0][0];
+    label->y_offset = zone->pts[0][1];
+    label->font_params.font_color = (NvOSD_ColorParams){1.0, 1.0, 0.0, 1.0};
+    label->font_params.font_name = g_strdup("Serif");
+    label->font_params.font_size = 10;
+  }
+}
+
+static gboolean is_tracked_person(const NvDsObjectMeta *obj) {
+  return obj->class_id == 0 && obj->unique_component_id == 1 &&
+         obj->object_id != UNTRACKED_OBJECT_ID;
+}
+
+static void on_new_person(guint src, NvDsObjectMeta *obj) {
+
+  gpointer key = GSIZE_TO_POINTER(obj->object_id);
+  g_hash_table_add(seen_people[src], key);
+  g_print("source %u new person id=%" G_GUINT64_FORMAT " (total %u)\n", src,
+          obj->object_id, g_hash_table_size(seen_people[src]));
+  gboolean busy = FALSE;
+  g_object_get(G_OBJECT(sources[src]), "smart-rec-status", &busy, NULL);
+  if (busy) {
+    g_print("source %u: id %" G_GUINT64_FORMAT
+            " is in the clip being recorded\n",
+            src, obj->object_id);
+  } else {
+    NvDsSRSessionId session = 0;
+    g_signal_emit_by_name(sources[src], "start-sr", &session, CLIP_BEFORE_S,
+                          CLIP_AFTER_S, GSIZE_TO_POINTER(obj->object_id));
+  }
+}
+
+static void draw_feet(NvDsDisplayMeta **dm, NvDsFrameMeta *frame,
+                      NvDsBatchMeta *batch, gfloat foot_x, gfloat foot_y) {
+
+  NvOSD_CircleParams *circle = next_circle(dm, frame, batch);
+  circle->xc = foot_x;
+  circle->yc = foot_y;
+  circle->radius = 10;
+  circle->circle_color = (NvOSD_ColorParams){0.0, 0.0, 1.0, 1.0};
+}
+
+static void update_dwell(const Zone *zone, const NvDsFrameMeta *frame,
+                         const NvDsObjectMeta *obj, gfloat foot_x,
+                         gfloat foot_y, PolygonDwellMeta *dwell) {
+
+  gboolean inside = is_inside_polygon(zone, foot_x, foot_y);
+  gdouble dwell_sec = 0.0;
+  guint64 obj_id = obj->object_id;
+  /* position of this zone in zones[] = index of its table */
+  GHashTable *table = entry_times[zone - zones];
+
+  if (inside) {
+    GstClockTime *start_pts =
+        (GstClockTime *)g_hash_table_lookup(table, &obj_id);
+
+    if (!start_pts) {
+      guint64 *key = g_new(guint64, 1);
+      *key = obj_id;
+
+      start_pts = g_new(GstClockTime, 1);
+      *start_pts = frame->buf_pts;
+
+      g_hash_table_insert(table, key, start_pts);
+    }
+
+    if (GST_CLOCK_TIME_IS_VALID(frame->buf_pts) &&
+        frame->buf_pts >= *start_pts) {
+      dwell_sec = (gdouble)(frame->buf_pts - *start_pts) / GST_SECOND;
+    }
+  } else {
+    g_hash_table_remove(table, &obj_id);
+  }
+
+  dwell->is_inside = inside;
+  dwell->dwell_time_sec = dwell_sec;
+}
+
+static GstPadProbeReturn
+pgie_src_pad_buffer_probe(GstPad *pad, GstPadProbeInfo *info, gpointer data) {
+  GstBuffer *buf = (GstBuffer *)info->data;
+  NvDsBatchMeta *batch_meta = gst_buffer_get_nvds_batch_meta(buf);
 
   for (NvDsMetaList *l_frame = batch_meta->frame_meta_list; l_frame != NULL;
        l_frame = l_frame->next) {
     NvDsFrameMeta *frame_meta = (NvDsFrameMeta *)(l_frame->data);
     guint src = frame_meta->source_id;
-
-    if (src == 0) {
-      NvDsDisplayMeta *display_meta =
-          nvds_acquire_display_meta_from_pool(batch_meta);
-      display_meta->num_lines = num_pts;
-      for (int i = 0; i < num_pts; i++) {
-        int next = (i + 1) % num_pts;
-        NvOSD_LineParams *line = &display_meta->line_params[i];
-        line->x1 = pts[i][0];
-        line->y1 = pts[i][1];
-        line->x2 = pts[next][0];
-        line->y2 = pts[next][1];
-        line->line_width = 3;
-        line->line_color = (NvOSD_ColorParams){0.0, 1.0, 0.0, 1.0};
-      }
-
-      nvds_add_display_meta_to_frame(frame_meta, display_meta);
-    }
+    NvDsDisplayMeta *display_meta =
+        nvds_acquire_display_meta_from_pool(batch_meta);
+    draw_zones(&display_meta, frame_meta, batch_meta);
 
     for (NvDsMetaList *l_obj = frame_meta->obj_meta_list; l_obj != NULL;
          l_obj = l_obj->next) {
       NvDsObjectMeta *obj = (NvDsObjectMeta *)l_obj->data;
-      if (obj->unique_component_id == 1 &&
-          obj->object_id != UNTRACKED_OBJECT_ID) {
-        gpointer key = GSIZE_TO_POINTER(obj->object_id);
-        if (!g_hash_table_contains(seen_people[src], key)) {
-          g_hash_table_add(seen_people[src], key);
-          g_print("source %u new person id=%" G_GUINT64_FORMAT " (total %u)\n",
-                  src, obj->object_id, g_hash_table_size(seen_people[src]));
-#if THUMBNAILS
-          NvDsObjEncUsrArgs user_data = {0};
-          user_data.saveImg = TRUE;
-          user_data.attachUsrMeta = TRUE;
-          user_data.scaleImg = FALSE;
-          user_data.quality = 85;
-          snprintf(user_data.fileNameImg, sizeof(user_data.fileNameImg),
-                   "thumbs/src%u_id%" G_GUINT64_FORMAT ".jpg", src,
-                   obj->object_id);
-          nvds_obj_enc_process(enc_ctx, &user_data, surface, obj, frame_meta);
-          queued = true;
-#endif
-          gboolean busy = FALSE;
-          g_object_get(G_OBJECT(sources[src]), "smart-rec-status", &busy, NULL);
-          if (busy) {
-            g_print("source %u: id %" G_GUINT64_FORMAT
-                    " is in the clip being recorded\n",
-                    src, obj->object_id);
-          } else {
-            NvDsSRSessionId session = 0;
-            g_signal_emit_by_name(sources[src], "start-sr", &session,
-                                  CLIP_BEFORE_S, CLIP_AFTER_S,
-                                  GSIZE_TO_POINTER(obj->object_id));
-          }
-        }
+      if (!is_tracked_person(obj))
+        continue;
+
+      gpointer key = GSIZE_TO_POINTER(obj->object_id);
+      if (!g_hash_table_contains(seen_people[src], key)) {
+        on_new_person(src, obj);
       }
 
-      if (obj->class_id == 0 && src == 0 && obj->unique_component_id == 1 &&
-          obj->object_id != UNTRACKED_OBJECT_ID) {
-        gfloat foot_x = obj->rect_params.left + (obj->rect_params.width * 0.5f);
-        gfloat foot_y = obj->rect_params.top + obj->rect_params.height;
+      gfloat foot_x = obj->rect_params.left + (obj->rect_params.width * 0.5f);
+      gfloat foot_y = obj->rect_params.top + obj->rect_params.height;
 
-        gboolean inside = is_inside_polygon(foot_x, foot_y);
-        gdouble dwell_sec = 0.0;
-        guint64 obj_id = obj->object_id;
+      draw_feet(&display_meta, frame_meta, batch_meta, foot_x, foot_y);
 
-        if (inside) {
-          GstClockTime *start_pts =
-              (GstClockTime *)g_hash_table_lookup(entry_times[src], &obj_id);
+      for (guint z = 0; z < num_zones; z++) {
+        const Zone *zone = &zones[z];
+        if (zone->source_id != src)
+          continue;
 
-          if (!start_pts) {
-            guint64 *key = g_new(guint64, 1);
-            *key = obj_id;
-
-            start_pts = g_new(GstClockTime, 1);
-            *start_pts = frame_meta->buf_pts;
-
-            g_hash_table_insert(entry_times[src], key, start_pts);
-          }
-
-          if (GST_CLOCK_TIME_IS_VALID(frame_meta->buf_pts) &&
-              frame_meta->buf_pts >= *start_pts) {
-            dwell_sec =
-                (gdouble)(frame_meta->buf_pts - *start_pts) / GST_SECOND;
-          }
-        } else {
-          g_hash_table_remove(entry_times[src], &obj_id);
-        }
+        PolygonDwellMeta dwell;
+        update_dwell(zone, frame_meta, obj, foot_x, foot_y, &dwell);
 
         NvDsUserMeta *user_meta = nvds_acquire_user_meta_from_pool(batch_meta);
-        PolygonDwellMeta *dwell_meta = g_new0(PolygonDwellMeta, 1);
-        dwell_meta->is_inside = inside;
-        dwell_meta->dwell_time_sec = dwell_sec;
-
-        user_meta->user_meta_data = (gpointer)dwell_meta;
+        PolygonDwellMeta *dwell_copy = g_new(PolygonDwellMeta, 1);
+        *dwell_copy = dwell;
+        user_meta->user_meta_data = dwell_copy;
         user_meta->base_meta.meta_type = NVDS_USER_POLYGON_DWELL_META;
         user_meta->base_meta.copy_func = copy_dwell_meta;
         user_meta->base_meta.release_func = release_dwell_meta;
@@ -260,13 +374,9 @@ pgie_src_pad_buffer_probe(GstPad *pad, GstPadProbeInfo *info, gpointer data) {
         nvds_add_user_meta_to_obj(obj, user_meta);
       }
     }
-  }
 
-#if THUMBNAILS
-  if (queued)
-    nvds_obj_enc_finish(enc_ctx);
-  gst_buffer_unmap(buf, &inmap);
-#endif
+    nvds_add_display_meta_to_frame(frame_meta, display_meta);
+  }
 
   return GST_PAD_PROBE_OK;
 }
@@ -327,12 +437,13 @@ int main(int argc, char *argv[]) {
 
   for (guint i = 0; i < num_sources; i++) {
     seen_people[i] = g_hash_table_new(g_direct_hash, g_direct_equal);
-    /* object_id (guint64 *) -> entry buf_pts (GstClockTime *); both g_new'd,
-     * so the table frees them on remove/destroy */
-    entry_times[i] =
-        g_hash_table_new_full(g_int64_hash, g_int64_equal, g_free, g_free);
     g_print("Source %u: %s\n", i, uris[i]);
   }
+  /* object_id (guint64 *) -> entry buf_pts (GstClockTime *); both g_new'd,
+   * so the table frees them on remove/destroy */
+  for (guint z = 0; z < num_zones; z++)
+    entry_times[z] =
+        g_hash_table_new_full(g_int64_hash, g_int64_equal, g_free, g_free);
   g_print("Muxer resolution: %dx%d\n", MUXER_WIDTH, MUXER_HEIGHT);
 
   int current_device = -1;
@@ -419,47 +530,42 @@ int main(int argc, char *argv[]) {
   gst_bin_add_many(GST_BIN(pipeline), streammux, pgie_people, tracker,
                    sgie_face, tiler, nvvidconv, nvosd, sink, NULL);
 
+  /* nvdsosd must come after the tiler: placed before it (on the batch), it
+   * drew one camera's objects on the other camera's frame */
   if (!gst_element_link_many(streammux, pgie_people, tracker, sgie_face, tiler,
                              nvvidconv, nvosd, sink, NULL)) {
     g_printerr("Elements could not be linked. Exiting.\n");
     return -1;
   }
 
-#if THUMBNAILS
-  NvDsObjEncCtxHandle enc_ctx = nvds_obj_enc_create_context(0);
-  if (!enc_ctx) {
-    g_printerr("Could not create the JPEG encoder context.\n");
-    return -1;
-  }
-  g_mkdir_with_parents("thumbs", 0775);
-#else
-  gpointer enc_ctx = NULL; /* probe data, unused without thumbnails */
-#endif
   g_mkdir_with_parents("clips", 0775);
 
   g_print("Playing %u source(s)\n", num_sources);
   gst_element_set_state(pipeline, GST_STATE_PLAYING);
   GstPad *inf_pad = gst_element_get_static_pad(sgie_face, "src");
   gst_pad_add_probe(inf_pad, GST_PAD_PROBE_TYPE_BUFFER,
-                    pgie_src_pad_buffer_probe, enc_ctx, NULL);
+                    pgie_src_pad_buffer_probe, NULL, NULL);
   gst_object_unref(inf_pad);
+
+  GstPad *draw_pad = gst_element_get_static_pad(nvosd, "sink");
+  gst_pad_add_probe(draw_pad, GST_PAD_PROBE_TYPE_BUFFER,
+                    osd_sink_pad_buffer_probe, NULL, NULL);
+  gst_object_unref(draw_pad);
 
   g_unix_signal_add(SIGINT, on_sigint, pipeline);
   g_main_loop_run(loop);
 
   gst_element_set_state(pipeline, GST_STATE_NULL);
-#if THUMBNAILS
-  nvds_obj_enc_destroy_context(enc_ctx);
-#endif
   gst_object_unref(GST_OBJECT(pipeline));
   g_source_remove(bus_watch_id);
   g_main_loop_unref(loop);
 
   for (guint i = 0; i < num_sources; i++) {
     g_hash_table_destroy(seen_people[i]);
-    g_hash_table_destroy(entry_times[i]);
     g_free(uris[i]);
   }
+  for (guint z = 0; z < num_zones; z++)
+    g_hash_table_destroy(entry_times[z]);
 
   return 0;
 }
