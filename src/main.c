@@ -405,6 +405,56 @@ static void process_person(NvDsDisplayMeta **dm, NvDsFrameMeta *frame,
   }
 }
 
+/* FPENet output on one face: pointers to its 80 (x, y) keypoints, in the
+   80x80 crop, and their 80 confidences. FALSE if the face has none (faces
+   under input-object-min-* are skipped by nvinfer). The memory belongs to
+   nvinfer: read it during the probe only, never free it. */
+static gboolean find_landmarks(const NvDsObjectMeta *face, float **kp,
+                               float **conf) {
+  *kp = NULL;
+  *conf = NULL;
+  for (NvDsUserMetaList *l_user = face->obj_user_meta_list; l_user != NULL;
+       l_user = l_user->next) {
+    NvDsUserMeta *user_meta = (NvDsUserMeta *)(l_user->data);
+    if (user_meta->base_meta.meta_type != NVDSINFER_TENSOR_OUTPUT_META)
+      continue;
+    NvDsInferTensorMeta *tensor_meta =
+        (NvDsInferTensorMeta *)user_meta->user_meta_data;
+    for (guint i = 0; i < tensor_meta->num_output_layers; i++) {
+      const char *name = tensor_meta->output_layers_info[i].layerName;
+      if (g_strcmp0(name, "softargmax") == 0)
+        *kp = (float *)tensor_meta->out_buf_ptrs_host[i];
+      else if (g_strcmp0(name, "softargmax:1") == 0)
+        *conf = (float *)tensor_meta->out_buf_ptrs_host[i];
+    }
+    /* one tensor meta per face from this model: stop looking */
+    break;
+  }
+  return *kp != NULL && *conf != NULL;
+}
+
+/* draw the 80 facial landmarks of one face, scaled from the 80x80 crop
+   to the face box */
+static void process_face(NvDsDisplayMeta **dm, NvDsFrameMeta *frame,
+                         NvDsBatchMeta *batch, NvDsObjectMeta *face) {
+  float *kp, *conf;
+  if (!find_landmarks(face, &kp, &conf))
+    return;
+
+  for (guint k = 0; k < 80; k++) {
+    float fx = face->rect_params.left +
+               kp[2 * k] * face->rect_params.width / 80.0f;
+    float fy = face->rect_params.top +
+               kp[2 * k + 1] * face->rect_params.height / 80.0f;
+    NvOSD_CircleParams *c = next_circle(dm, frame, batch);
+    c->xc = fx;
+    c->yc = fy;
+    c->radius = 2;
+    c->circle_color = (NvOSD_ColorParams){1.0, 0.0, 0.0, 1.0};
+    c->has_bg_color = 0;
+  }
+}
+
 static GstPadProbeReturn
 pgie_src_pad_buffer_probe(GstPad *pad, GstPadProbeInfo *info, gpointer data) {
   GstBuffer *buf = (GstBuffer *)info->data;
@@ -423,44 +473,7 @@ pgie_src_pad_buffer_probe(GstPad *pad, GstPadProbeInfo *info, gpointer data) {
       if (is_tracked_person(obj)) {
         process_person(&display_meta, frame_meta, batch_meta, obj);
       } else if (obj->unique_component_id == 2) {
-        float *kp = NULL;
-        float *conf = NULL;
-
-        for (NvDsUserMetaList *l_user = obj->obj_user_meta_list; l_user != NULL;
-             l_user = l_user->next) {
-          NvDsUserMeta *user_meta = (NvDsUserMeta *)(l_user->data);
-          if (user_meta->base_meta.meta_type != NVDSINFER_TENSOR_OUTPUT_META)
-            continue;
-          NvDsInferTensorMeta *tensor_meta =
-              (NvDsInferTensorMeta *)user_meta->user_meta_data;
-          for (int i = 0; i < tensor_meta->num_output_layers; i++) {
-            const char *name = tensor_meta->output_layers_info[i].layerName;
-            if (g_strcmp0(name, "softargmax") == 0) {
-              kp = (float *)tensor_meta->out_buf_ptrs_host[i];
-            } else if (g_strcmp0(name, "softargmax:1") == 0) {
-              conf = (float *)tensor_meta->out_buf_ptrs_host[i];
-            }
-          }
-          /* one tensor meta per face from this model: stop looking */
-          break;
-        }
-        /* small faces (input-object-min-*) get no landmarks */
-        if (!kp || !conf)
-          continue;
-
-        for (int k = 0; k < 80; k++) {
-          float fx = obj->rect_params.left +
-                     kp[2 * k] * obj->rect_params.width / 80.0f;
-          float fy = obj->rect_params.top +
-                     kp[2 * k + 1] * obj->rect_params.height / 80.0f;
-          NvOSD_CircleParams *c =
-              next_circle(&display_meta, frame_meta, batch_meta);
-          c->xc = fx;
-          c->yc = fy;
-          c->radius = 2;
-          c->circle_color = (NvOSD_ColorParams){1.0, 0.0, 0.0, 1.0};
-          c->has_bg_color = 0;
-        }
+        process_face(&display_meta, frame_meta, batch_meta, obj);
       }
     }
 
