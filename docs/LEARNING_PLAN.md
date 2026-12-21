@@ -21,13 +21,13 @@ the assigned task list.
 | 2 | Probe: count people per frame | `deepstream-test1` | done (people + faces, by `unique_component_id`) |
 | 3 | Tracker (`nvtracker`), then a secondary model | `deepstream-test2` | done (NvDCF_perf, 640×384, unique people) |
 | 4 | JPEG thumbnails of new people | `deepstream-image-meta-test` | done (§8; first-crop filter still open) |
-| 5 | Zones (ROIs) + custom metadata (time in zone) | `deepstream-user-metadata-test` | **next** (§11) |
+| 5 | Zones (ROIs) + custom metadata (time in zone) | `deepstream-user-metadata-test` | **in progress** (§11; closing steps in §11.4) |
 | 6 | Multiple sources, `nvmultistreamtiler` | `deepstream-test3` | done (1–4 sources, tiled) |
 | 7 | RTSP input (simulated cameras), RTSP output / save to file in H.265 | `deepstream-test3` + test1–3 variants | simulated cameras, reading and event clips (§9) done; continuous recording (§7.4) later |
-| 8 | Graphviz pipeline graphs | `GST_DEBUG_DUMP_DOT_DIR` | |
-| 9 | Raw tensor output + custom parsing | `deepstream-infer-tensor-meta-test` | |
+| 8 | Graphviz pipeline graphs | `GST_DEBUG_DUMP_DOT_DIR` | next after stage 5 (§12) |
+| 9 | Raw tensor output + custom parsing | `deepstream-infer-tensor-meta-test` | then (§13, together with FacialLandmarks) |
 | 10 | PeopleNet → FaceDetect (§4, moved up) | "Programación de pipeline… PeopleNet->FaceDetect" | done |
-| 10b | **Two sources:** YoloV5 → Tracker → FaceDetect → FacialLandmarks (see below) | "Programación de pipeline con dos sources…" | YOLOv5 done (§10); FacialLandmarks after stage 9 |
+| 10b | **Two sources:** YoloV5 → Tracker → FaceDetect → FacialLandmarks (see below) | "Programación de pipeline con dos sources…" | YOLOv5 done (§10); FacialLandmarks in §13 |
 | 11 | OpenCV plugin, ONet (MTCNN) as secondary | `deepstream-opencv-test` | |
 | 12 | Pose estimation (ResNet18 / DenseNet) | `deepstream_pose_estimation` | |
 | 13 | Primary → secondary classifier on a fixed ROI | | |
@@ -1580,12 +1580,32 @@ counts are in the same range as with PeopleNet.
 ---
 
 
-## 11. Stage 5 — Zones + custom metadata (time in zone) — **next**
+## 11. Stage 5 — Zones + custom metadata (time in zone) — **in progress**
 
 Goal: each camera has a zone (e.g. the checkout). For every tracked person
 the app knows **how long they have been inside it**, carries that number
 **as metadata on the person's object**, and a second probe further down the
-pipeline reads it and draws `person 17 · 42 s` on the box.
+pipeline reads it and **prints events to the console** (the stand-in for
+what will later go to a broker or a log).
+
+> **Design as built (differs from the first draft below):**
+> - **Drawing stays in the writer** (probe A, before the tiler): zones,
+>   names and feet points use camera coordinates, which are only valid
+>   before `nvmultistreamtiler`. Display meta added after the tiler with
+>   camera coordinates lands in the wrong place (the "double polygon").
+>   Moving `nvdsosd` before the tiler was tried and drew one camera's
+>   objects on the other, so it was reverted.
+> - **The reader (probe B) does not need to draw.** Its job is to prove the
+>   meta travels with the buffer and to *consume* it, as `nvmsgconv` would:
+>   print enter / leave / dwell events.
+> - **Several zones per camera:** a flat `zones[]` table where each zone
+>   has a `source_id`; one `entry_times` hash table **per zone** (indexed by
+>   the zone's position in `zones[]`), so overlapping zones and one person
+>   in two zones work.
+> - **Zones as of `be331d0`:** left/right door on camera 0, left/right aisle
+>   on camera 1. The aisles are drawn where the feet points *land*, shelf
+>   faces included: people behind a shelf have their box cut off by it, so
+>   their feet point is higher than where they stand.
 
 Task list item: `deepstream-user-metadata-test` (attaching your own data,
 see "Metadata features" in §1). You write the code; this section is the map.
@@ -1706,4 +1726,154 @@ nvurisrcbin ×2 ─► nvstreammux ─► nvinfer (YOLO) ─► nvtracker ─►
 **Done when:** both cameras show their zone; people inside it get
 `person N · S s` on their box, read in probe B from your own `ZoneMeta`;
 the exit summary prints per-camera counts and the longest stay; memory is
-flat over 10 minutes.
+flat over 10 minutes. *(Updated in §11.4: the reader prints instead of
+labelling.)*
+
+### 11.4 Closing the stage
+
+What is left after `be331d0`:
+
+1. **`zone_id` in the meta.** `PolygonDwellMeta` says *whether* and *how
+   long*, not *which zone*. Add `guint zone_id` and set it in
+   `update_dwell`. Copy and release need no change (`*dst = *src` copies
+   the new field too).
+2. **Only attach when it means something.** Today one meta is attached per
+   person per zone of that camera, inside or not. Decide: attach only when
+   inside (the reader then needs no `is_inside` check), or keep both and
+   let the reader detect enter/leave. Either is fine; know which you chose.
+3. **Reader prints events, not labels.** In probe B, for each dwell meta:
+   - **enter:** first frame a (person, zone) pair is inside →
+     `[cam 1] person 17 entered "left aisle"`;
+   - **leave:** the pair was inside last time and no longer is →
+     `[cam 1] person 17 left "left aisle" after 42.3 s`;
+   - don't print every frame (15 fps × people × zones floods the console).
+     Leave detection needs memory in the reader too (a small set of
+     "inside" pairs), or the writer can put an `event` field
+     (`NONE / ENTER / LEAVE`) in the meta so the reader stays stateless.
+     The second option is the better metadata exercise: the writer decides,
+     the meta carries the decision, the reader only formats it.
+   - People who vanish while inside (tracker loses them) never "leave":
+     note it, handle it later (e.g. drop entries not seen for N seconds).
+4. **Exit summary** (step 6 of 11.2), per zone: entries, unique visitors,
+   longest stay.
+5. **Optional: zones from a file.** `config/zones.txt` read with `GKeyFile`
+   (`[zone-N]` groups with `source-id`, `name`, `points=x;y;x;y…`), so
+   tuning points needs no rebuild. `zones[]` becomes
+   `static Zone zones[MAX_ZONES]` + `num_zones`; `entry_times` is sized
+   by `MAX_ZONES`; names from `g_key_file_get_string` must be freed.
+6. **Watch memory** for 10 minutes (11.3).
+
+**Done when:** every camera draws its zones; the console shows one line
+per enter and per leave, with zone name and seconds, read in probe B from
+your own meta; the exit summary prints per zone; memory is flat.
+
+## 12. Stage 8 — Graphviz pipeline graphs — next after stage 5
+
+Goal: a picture of the real pipeline, every element and pad with its
+negotiated caps. Useful for debugging, and for showing the work.
+Reference: https://embeddedartistry.com/blog/2018/02/22/generating-gstreamer-pipeline-graphs/
+
+### 12.1 Concepts
+
+- GStreamer can write the pipeline as a Graphviz `.dot` file. It does so
+  only if the environment variable `GST_DEBUG_DUMP_DOT_DIR` is set (to an
+  existing directory) **before `gst_init`**; otherwise the calls do nothing.
+- `gst-launch-1.0` dumps automatically at each state change. In your own
+  app you call the macro yourself:
+  `GST_DEBUG_BIN_TO_DOT_FILE(GST_BIN(pipeline), GST_DEBUG_GRAPH_SHOW_ALL, "name")`.
+- **When:** caps are only negotiated once data flows, so dump when the
+  pipeline reaches PLAYING (a graph at NULL/READY shows elements with no
+  caps). `nvurisrcbin` creates its inner elements dynamically, which is
+  another reason to dump late.
+- The detail flags (`GST_DEBUG_GRAPH_SHOW_ALL`, `..._MEDIA_TYPE`,
+  `..._CAPS_DETAILS`, …) control how much text goes in each box; `ALL`
+  is large but complete.
+
+### 12.2 Steps
+
+1. In `bus_call`, handle `GST_MESSAGE_STATE_CHANGED`; keep only messages
+   whose source is the pipeline itself (`GST_MESSAGE_SRC(msg) ==
+   GST_OBJECT(pipeline)`; every element posts one), parse with
+   `gst_message_parse_state_changed`, and dump when `new_state ==
+   GST_STATE_PLAYING`. The pipeline needs to be reachable from `bus_call`
+   (its `data` argument or a global).
+2. Run with `GST_DEBUG_DUMP_DOT_DIR=/tmp/dots ./retail-counter …`.
+3. Render: `dot -Tpng file.dot -o pipeline.png` (or `-Tsvg`, better for
+   zooming). If `dot` is not on the Jetson (`sudo apt install graphviz`),
+   copy the `.dot` to the PC and render there.
+4. Optionally also dump on `GST_MESSAGE_ERROR`, to see the state at the
+   moment of failure.
+
+**Done when:** a PNG/SVG of the running two-camera pipeline, where you can
+point at each element of the diagram in §11 and read the caps between
+`nvstreammux` and `nvinfer` (batch, NVMM memory, resolution).
+
+## 13. Stages 9 + 10b — Tensor meta and FacialLandmarks (FPENet)
+
+Goal: run a model `nvinfer` cannot parse by itself, read its raw output
+tensors in a probe, and turn them into results. The task list has two
+items that meet here: `deepstream-infer-tensor-meta-test` and the
+FacialLandmarks part of "YoloV5 → FaceDetect → FacialLandmarks → Tracker".
+Model: https://catalog.ngc.nvidia.com/orgs/nvidia/models/tlt_fpenet
+
+```
+… ─► nvinfer (YOLO) ─► nvtracker ─► nvinfer (faces) ─► nvinfer (FPENet,
+     secondary on faces, output-tensor-meta=1) ─► [probe: parse tensors,
+     draw 80 points] ─► tiler ─► …
+```
+
+### 13.1 Concepts
+
+- **`output-tensor-meta=1`** in an `nvinfer` config: besides (or instead
+  of) its own parsing, `nvinfer` attaches the raw output layers as
+  `NvDsInferTensorMeta` user meta (`NVDSINFER_TENSOR_OUTPUT_META`). For a
+  primary it hangs off the **frame**, for a secondary off the **object**
+  it ran on, i.e. the face. Same user-meta list walk as in §11, a
+  different `meta_type`.
+- **What is inside:** `num_output_layers`, `output_layers_info[i]`
+  (name, dims, data type) and `out_buf_ptrs_host[i]` (the data, already on
+  the CPU). It is the same `NvDsInferLayerInfo` the YOLO parser receives
+  (§10): this time you do the parsing in a probe.
+- **`network-type=100`** ("other"): tells `nvinfer` not to try to parse the
+  output as detector or classifier. With `output-tensor-meta=1` that is
+  how a custom model is run.
+- **Secondary on faces:** `process-mode=2`, `operate-on-gie-id` = the face
+  model's `gie-unique-id`, and `operate-on-class-ids` for the face class.
+- **FPENet:** input is a small grayscale face crop (80×80, one channel);
+  output is 80 facial keypoints (x, y) plus a confidence each. **Check the
+  real layer names and shapes** of the model you download (trtexec prints
+  them, or list `output_layers_info` in the probe) before writing the
+  parser. Keypoints come in the **crop's** coordinates (80×80): scale them
+  back with the face box (`left + x * width / 80`, same for y).
+- The sample `deepstream-infer-tensor-meta-test` (in
+  `sources/apps/sample_apps/`) is the reference for the walk and for
+  `network-type=100`; read it, then write it in your app.
+
+### 13.2 Steps
+
+1. **Get the model and build the engine** (trtexec as in §10.4, small
+   batch: faces per batch can be many, so set a max batch of e.g. 16 and
+   watch memory). Note input/output names and shapes.
+2. **Config** `config/sgie_fpenet.txt`: model files, `network-type=100`,
+   `output-tensor-meta=1`, `process-mode=2`, `operate-on-gie-id`,
+   `gie-unique-id=3`, `model-color-format=2` (grayscale),
+   `net-scale-factor` per the model card, `batch-size`.
+3. **Add the element** after the face `nvinfer`; move the writer probe
+   after it (or add a second probe there).
+4. **First probe: just list.** For each face object, find the tensor meta
+   and print each layer's name and dims once. Confirm it matches step 1.
+5. **Parse:** cast `out_buf_ptrs_host[i]` to `float *`, read 80 (x, y)
+   pairs and confidences, scale to frame coordinates.
+6. **Draw:** 80 small circles per face; that is 5 display metas per face
+   with 16 circles each, so your `next_circle` helper's rollover is
+   exactly what this needs. Skip low-confidence points.
+7. **Measure:** FPS before and after with 2 cameras and several faces.
+   Secondary models run once per object, so cost grows with the number of
+   faces; `interval` or `secondary-reinfer-interval` (or only running on
+   faces bigger than N pixels: `input-object-min-width/height`) are the
+   knobs.
+
+**Done when:** each detected face shows its landmarks in the right place
+on both cameras, parsed by your probe from `NvDsInferTensorMeta`; you can
+explain what `network-type=100` and `output-tensor-meta` change; FPS
+measured. That closes stage 9 and the two-source pipeline item (10b).

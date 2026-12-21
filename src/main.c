@@ -26,6 +26,7 @@
 #include <gst/rtsp-server/rtsp-server.h>
 #include <stdio.h>
 #include <string.h>
+#include <sys/types.h>
 #include <unistd.h>
 
 #define MAX_SOURCES 4
@@ -51,12 +52,10 @@ static Zone zones[] = {
      .name = "right door",
      .num_points = 4,
      .pts = {{1100, 340}, {1100, 500}, {1200, 510}, {1200, 330}}},
-    /* TODO: placeholder points, tune for camera 1 */
     {.id = 3,
      .source_id = 1,
      .name = "left aisle",
      .num_points = 5,
-     /* old left edge is the new right edge; left side clipped at x = 0 */
      .pts = {{530, 100}, {360, 719}, {0, 719}, {0, 623}, {380, 100}}},
     {.id = 4,
      .source_id = 1,
@@ -68,8 +67,14 @@ static const guint num_zones = G_N_ELEMENTS(zones);
 
 static GHashTable *seen_people[MAX_SOURCES];
 static GstElement *sources[MAX_SOURCES];
-/* one table per zone, same order as zones[]: object_id -> entry buf_pts */
 static GHashTable *entry_times[G_N_ELEMENTS(zones)];
+
+static const Zone *zone_by_id(guint zone_id) {
+  for (guint z = 0; z < num_zones; z++)
+    if (zones[z].id == zone_id)
+      return &zones[z];
+  return NULL;
+}
 
 static gboolean is_inside_polygon(const Zone *zone, gfloat px, gfloat py) {
   gboolean inside = FALSE;
@@ -88,14 +93,13 @@ static gboolean is_inside_polygon(const Zone *zone, gfloat px, gfloat py) {
 #define NVDS_USER_POLYGON_DWELL_META                                           \
   (nvds_get_user_meta_type((gchar *)"NVIDIA.USER.POLYGON_DWELL"))
 
-typedef struct _PolygonPoint {
-  gfloat x;
-  gfloat y;
-} PolygonPoint;
+typedef enum { NONE, ENTER, LEAVE } Event;
 
 typedef struct PolygonDwellMeta {
   gboolean is_inside;
   gdouble dwell_time_sec;
+  guint zone_id;
+  Event event;
 } PolygonDwellMeta;
 
 static gpointer copy_dwell_meta(gpointer data, gpointer user_data) {
@@ -108,6 +112,8 @@ static gpointer copy_dwell_meta(gpointer data, gpointer user_data) {
       (PolygonDwellMeta *)g_malloc(sizeof(struct PolygonDwellMeta));
   dst_meta->is_inside = src_meta->is_inside;
   dst_meta->dwell_time_sec = src_meta->dwell_time_sec;
+  dst_meta->zone_id = src_meta->zone_id;
+  dst_meta->event = src_meta->event;
   return (gpointer)dst_meta;
 }
 
@@ -130,9 +136,9 @@ static void cb_sr_done(GstElement *bin, gpointer info_ptr, gpointer user_data,
   gchar *to =
       g_strdup_printf("clips/src%u_id%" G_GUINT64_FORMAT ".mp4", src, id);
   if (g_rename(from, to) == 0)
-    g_print("clip saved: %s (%.1f s)\n", to, info->duration / 1000.0);
+    g_print("[CLIP] saved %s (%.1f s)\n", to, info->duration / 1000.0);
   else
-    g_printerr("clip saved as %s (rename failed)\n", from);
+    g_printerr("[CLIP] saved as %s (rename failed)\n", from);
   g_free(from);
   g_free(to);
 }
@@ -188,14 +194,20 @@ osd_sink_pad_buffer_probe(GstPad *pad, GstPadProbeInfo *info, gpointer data) {
           PolygonDwellMeta *dwell_meta =
               (PolygonDwellMeta *)user_meta->user_meta_data;
 
-          if (dwell_meta->is_inside) {
-            g_free(obj_meta->text_params.display_text);
-            obj_meta->text_params.display_text = g_strdup_printf(
-                "ID:%" G_GUINT64_FORMAT " | %.1fs", obj_meta->object_id,
-                dwell_meta->dwell_time_sec);
-            obj_meta->rect_params.border_color =
-                (NvOSD_ColorParams){1.0, 0.0, 0.0, 1.0};
-          }
+          /* after the tiler every object sits in one frame meta, so
+             frame_meta->source_id is 0 here: take the camera from the zone */
+          const Zone *zone = zone_by_id(dwell_meta->zone_id);
+          if (!zone)
+            continue;
+
+          if (dwell_meta->event == ENTER)
+            g_print("[ZONE] cam %u: person %" G_GUINT64_FORMAT " entered \"%s\"\n",
+                    zone->source_id, obj_meta->object_id, zone->name);
+          else if (dwell_meta->event == LEAVE)
+            g_print("[ZONE] cam %u: person %" G_GUINT64_FORMAT
+                    " left \"%s\" after %.1f s\n",
+                    zone->source_id, obj_meta->object_id, zone->name,
+                    dwell_meta->dwell_time_sec);
         }
       }
     }
@@ -265,12 +277,12 @@ static void on_new_person(guint src, NvDsObjectMeta *obj) {
 
   gpointer key = GSIZE_TO_POINTER(obj->object_id);
   g_hash_table_add(seen_people[src], key);
-  g_print("source %u new person id=%" G_GUINT64_FORMAT " (total %u)\n", src,
+  g_print("[PERSON] cam %u: new person %" G_GUINT64_FORMAT " (total %u)\n", src,
           obj->object_id, g_hash_table_size(seen_people[src]));
   gboolean busy = FALSE;
   g_object_get(G_OBJECT(sources[src]), "smart-rec-status", &busy, NULL);
   if (busy) {
-    g_print("source %u: id %" G_GUINT64_FORMAT
+    g_print("[CLIP] cam %u: person %" G_GUINT64_FORMAT
             " is in the clip being recorded\n",
             src, obj->object_id);
   } else {
@@ -310,8 +322,10 @@ static void update_dwell(const Zone *zone, const NvDsFrameMeta *frame,
 
       start_pts = g_new(GstClockTime, 1);
       *start_pts = frame->buf_pts;
-
+      dwell->event = ENTER;
       g_hash_table_insert(table, key, start_pts);
+    } else {
+      dwell->event = NONE;
     }
 
     if (GST_CLOCK_TIME_IS_VALID(frame->buf_pts) &&
@@ -319,11 +333,23 @@ static void update_dwell(const Zone *zone, const NvDsFrameMeta *frame,
       dwell_sec = (gdouble)(frame->buf_pts - *start_pts) / GST_SECOND;
     }
   } else {
-    g_hash_table_remove(table, &obj_id);
+    GstClockTime *start_pts =
+        (GstClockTime *)g_hash_table_lookup(table, &obj_id);
+    if (start_pts) {
+      /* was inside until now: report the whole stay, then forget it */
+      dwell->event = LEAVE;
+      if (GST_CLOCK_TIME_IS_VALID(frame->buf_pts) &&
+          frame->buf_pts >= *start_pts)
+        dwell_sec = (gdouble)(frame->buf_pts - *start_pts) / GST_SECOND;
+      g_hash_table_remove(table, &obj_id);
+    } else {
+      dwell->event = NONE;
+    }
   }
 
   dwell->is_inside = inside;
   dwell->dwell_time_sec = dwell_sec;
+  dwell->zone_id = zone->id;
 }
 
 static GstPadProbeReturn
@@ -363,9 +389,22 @@ pgie_src_pad_buffer_probe(GstPad *pad, GstPadProbeInfo *info, gpointer data) {
         PolygonDwellMeta dwell;
         update_dwell(zone, frame_meta, obj, foot_x, foot_y, &dwell);
 
-        NvDsUserMeta *user_meta = nvds_acquire_user_meta_from_pool(batch_meta);
+        /* attach while inside, and once more on the frame they leave */
+        if (!dwell.is_inside && dwell.event != LEAVE)
+          continue;
+
+        if (dwell.is_inside) {
+          g_free(obj->text_params.display_text);
+          obj->text_params.display_text = g_strdup_printf(
+              "ID:%" G_GUINT64_FORMAT " | %.1fs", obj->object_id,
+              dwell.dwell_time_sec);
+          obj->rect_params.border_color =
+              (NvOSD_ColorParams){1.0, 0.0, 0.0, 1.0};
+        }
+
         PolygonDwellMeta *dwell_copy = g_new(PolygonDwellMeta, 1);
         *dwell_copy = dwell;
+        NvDsUserMeta *user_meta = nvds_acquire_user_meta_from_pool(batch_meta);
         user_meta->user_meta_data = dwell_copy;
         user_meta->base_meta.meta_type = NVDS_USER_POLYGON_DWELL_META;
         user_meta->base_meta.copy_func = copy_dwell_meta;
