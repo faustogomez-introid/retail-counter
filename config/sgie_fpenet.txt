@@ -1,0 +1,44 @@
+[property]
+gpu-id=0
+
+# --- preprocessing ---
+# FPENet takes raw 0-255 pixels: no 1/255 scaling, no mean offset
+net-scale-factor=1.0
+offsets=0.0
+# 2 = grayscale (the network input is 1x80x80)
+model-color-format=2
+# face crops are near square; no padding keeps the keypoint maths simple
+# (x_frame = left + x * width / 80, same for y)
+maintain-aspect-ratio=0
+
+# --- model files ---
+tlt-encoded-model=../models/fpenet/model.etlt
+tlt-model-key=nvidia_tlt
+int8-calib-file=../models/fpenet/int8_calibration.txt
+model-engine-file=../models/fpenet/model.etlt_b16_gpu0_fp16.engine
+# keypoints (80 x,y), their confidences, and the heatmaps; the engine
+# build log prints the real names: fix here if they differ
+output-blob-names=softargmax;softargmax:1;conv_keypoints_m80
+
+# --- how to run it ---
+# up to 16 face crops per batch
+batch-size=16
+# 2 = FP16 (int8-calib-file above is only used with network-mode=1)
+network-mode=2
+# 100 = other: nvinfer does not parse the output ...
+network-type=100
+# ... it attaches the raw output tensors as NvDsInferTensorMeta instead
+output-tensor-meta=1
+
+# --- secondary mode ---
+# 2 = run on objects (crops), not on the full frame
+process-mode=2
+# this nvinfer's ID
+gie-unique-id=3
+# only on objects produced by the face detector (gie-unique-id=2) ...
+operate-on-gie-id=2
+# ... of class 0 = face
+operate-on-class-ids=0
+# skip faces too small for 80x80 landmarks to mean anything
+input-object-min-width=20
+input-object-min-height=20

@@ -5,6 +5,7 @@
 #include "gst/gstbus.h"
 #include "gst/gstcaps.h"
 #include "gst/gstclock.h"
+#include "gst/gstdebugutils.h"
 #include "gst/gstelement.h"
 #include "gst/gstelementfactory.h"
 #include "gst/gstevent.h"
@@ -24,6 +25,7 @@
 #include <glib/gstdio.h>
 #include <gst/gst.h>
 #include <gst/rtsp-server/rtsp-server.h>
+#include <gstnvdsinfer.h>
 #include <stdio.h>
 #include <string.h>
 #include <sys/types.h>
@@ -168,6 +170,8 @@ static void cb_newpad(GstElement *decodebin, GstPad *decoder_src_pad,
 
 static gboolean on_sigint(gpointer data) {
   g_print("\nCtrl+C: stopping\n");
+  GST_DEBUG_BIN_TO_DOT_FILE(GST_BIN(data), GST_DEBUG_GRAPH_SHOW_MEDIA_TYPE,
+                            "retail-counter");
   gst_element_send_event(GST_ELEMENT(data), gst_event_new_eos());
   return G_SOURCE_REMOVE;
 }
@@ -201,7 +205,8 @@ osd_sink_pad_buffer_probe(GstPad *pad, GstPadProbeInfo *info, gpointer data) {
             continue;
 
           if (dwell_meta->event == ENTER)
-            g_print("[ZONE] cam %u: person %" G_GUINT64_FORMAT " entered \"%s\"\n",
+            g_print("[ZONE] cam %u: person %" G_GUINT64_FORMAT
+                    " entered \"%s\"\n",
                     zone->source_id, obj_meta->object_id, zone->name);
           else if (dwell_meta->event == LEAVE)
             g_print("[ZONE] cam %u: person %" G_GUINT64_FORMAT
@@ -352,6 +357,54 @@ static void update_dwell(const Zone *zone, const NvDsFrameMeta *frame,
   dwell->zone_id = zone->id;
 }
 
+/* everything done for one tracked person in one frame: first-seen
+   handling, feet marker, and the dwell meta for each zone of its camera */
+static void process_person(NvDsDisplayMeta **dm, NvDsFrameMeta *frame,
+                           NvDsBatchMeta *batch, NvDsObjectMeta *obj) {
+  guint src = frame->source_id;
+
+  gpointer key = GSIZE_TO_POINTER(obj->object_id);
+  if (!g_hash_table_contains(seen_people[src], key)) {
+    on_new_person(src, obj);
+  }
+
+  gfloat foot_x = obj->rect_params.left + (obj->rect_params.width * 0.5f);
+  gfloat foot_y = obj->rect_params.top + obj->rect_params.height;
+
+  draw_feet(dm, frame, batch, foot_x, foot_y);
+
+  for (guint z = 0; z < num_zones; z++) {
+    const Zone *zone = &zones[z];
+    if (zone->source_id != src)
+      continue;
+
+    PolygonDwellMeta dwell;
+    update_dwell(zone, frame, obj, foot_x, foot_y, &dwell);
+
+    /* attach while inside, and once more on the frame they leave */
+    if (!dwell.is_inside && dwell.event != LEAVE)
+      continue;
+
+    if (dwell.is_inside) {
+      g_free(obj->text_params.display_text);
+      obj->text_params.display_text =
+          g_strdup_printf("ID:%" G_GUINT64_FORMAT " | %.1fs", obj->object_id,
+                          dwell.dwell_time_sec);
+      obj->rect_params.border_color = (NvOSD_ColorParams){1.0, 0.0, 0.0, 1.0};
+    }
+
+    PolygonDwellMeta *dwell_copy = g_new(PolygonDwellMeta, 1);
+    *dwell_copy = dwell;
+    NvDsUserMeta *user_meta = nvds_acquire_user_meta_from_pool(batch);
+    user_meta->user_meta_data = dwell_copy;
+    user_meta->base_meta.meta_type = NVDS_USER_POLYGON_DWELL_META;
+    user_meta->base_meta.copy_func = copy_dwell_meta;
+    user_meta->base_meta.release_func = release_dwell_meta;
+
+    nvds_add_user_meta_to_obj(obj, user_meta);
+  }
+}
+
 static GstPadProbeReturn
 pgie_src_pad_buffer_probe(GstPad *pad, GstPadProbeInfo *info, gpointer data) {
   GstBuffer *buf = (GstBuffer *)info->data;
@@ -360,7 +413,6 @@ pgie_src_pad_buffer_probe(GstPad *pad, GstPadProbeInfo *info, gpointer data) {
   for (NvDsMetaList *l_frame = batch_meta->frame_meta_list; l_frame != NULL;
        l_frame = l_frame->next) {
     NvDsFrameMeta *frame_meta = (NvDsFrameMeta *)(l_frame->data);
-    guint src = frame_meta->source_id;
     NvDsDisplayMeta *display_meta =
         nvds_acquire_display_meta_from_pool(batch_meta);
     draw_zones(&display_meta, frame_meta, batch_meta);
@@ -368,49 +420,47 @@ pgie_src_pad_buffer_probe(GstPad *pad, GstPadProbeInfo *info, gpointer data) {
     for (NvDsMetaList *l_obj = frame_meta->obj_meta_list; l_obj != NULL;
          l_obj = l_obj->next) {
       NvDsObjectMeta *obj = (NvDsObjectMeta *)l_obj->data;
-      if (!is_tracked_person(obj))
-        continue;
+      if (is_tracked_person(obj)) {
+        process_person(&display_meta, frame_meta, batch_meta, obj);
+      } else if (obj->unique_component_id == 2) {
+        float *kp = NULL;
+        float *conf = NULL;
 
-      gpointer key = GSIZE_TO_POINTER(obj->object_id);
-      if (!g_hash_table_contains(seen_people[src], key)) {
-        on_new_person(src, obj);
-      }
-
-      gfloat foot_x = obj->rect_params.left + (obj->rect_params.width * 0.5f);
-      gfloat foot_y = obj->rect_params.top + obj->rect_params.height;
-
-      draw_feet(&display_meta, frame_meta, batch_meta, foot_x, foot_y);
-
-      for (guint z = 0; z < num_zones; z++) {
-        const Zone *zone = &zones[z];
-        if (zone->source_id != src)
-          continue;
-
-        PolygonDwellMeta dwell;
-        update_dwell(zone, frame_meta, obj, foot_x, foot_y, &dwell);
-
-        /* attach while inside, and once more on the frame they leave */
-        if (!dwell.is_inside && dwell.event != LEAVE)
-          continue;
-
-        if (dwell.is_inside) {
-          g_free(obj->text_params.display_text);
-          obj->text_params.display_text = g_strdup_printf(
-              "ID:%" G_GUINT64_FORMAT " | %.1fs", obj->object_id,
-              dwell.dwell_time_sec);
-          obj->rect_params.border_color =
-              (NvOSD_ColorParams){1.0, 0.0, 0.0, 1.0};
+        for (NvDsUserMetaList *l_user = obj->obj_user_meta_list; l_user != NULL;
+             l_user = l_user->next) {
+          NvDsUserMeta *user_meta = (NvDsUserMeta *)(l_user->data);
+          if (user_meta->base_meta.meta_type != NVDSINFER_TENSOR_OUTPUT_META)
+            continue;
+          NvDsInferTensorMeta *tensor_meta =
+              (NvDsInferTensorMeta *)user_meta->user_meta_data;
+          for (int i = 0; i < tensor_meta->num_output_layers; i++) {
+            const char *name = tensor_meta->output_layers_info[i].layerName;
+            if (g_strcmp0(name, "softargmax") == 0) {
+              kp = (float *)tensor_meta->out_buf_ptrs_host[i];
+            } else if (g_strcmp0(name, "softargmax:1") == 0) {
+              conf = (float *)tensor_meta->out_buf_ptrs_host[i];
+            }
+          }
+          /* one tensor meta per face from this model: stop looking */
+          break;
         }
+        /* small faces (input-object-min-*) get no landmarks */
+        if (!kp || !conf)
+          continue;
 
-        PolygonDwellMeta *dwell_copy = g_new(PolygonDwellMeta, 1);
-        *dwell_copy = dwell;
-        NvDsUserMeta *user_meta = nvds_acquire_user_meta_from_pool(batch_meta);
-        user_meta->user_meta_data = dwell_copy;
-        user_meta->base_meta.meta_type = NVDS_USER_POLYGON_DWELL_META;
-        user_meta->base_meta.copy_func = copy_dwell_meta;
-        user_meta->base_meta.release_func = release_dwell_meta;
-
-        nvds_add_user_meta_to_obj(obj, user_meta);
+        for (int k = 0; k < 80; k++) {
+          float fx = obj->rect_params.left +
+                     kp[2 * k] * obj->rect_params.width / 80.0f;
+          float fy = obj->rect_params.top +
+                     kp[2 * k + 1] * obj->rect_params.height / 80.0f;
+          NvOSD_CircleParams *c =
+              next_circle(&display_meta, frame_meta, batch_meta);
+          c->xc = fx;
+          c->yc = fy;
+          c->radius = 2;
+          c->circle_color = (NvOSD_ColorParams){1.0, 0.0, 0.0, 1.0};
+          c->has_bg_color = 0;
+        }
       }
     }
 
@@ -501,6 +551,8 @@ int main(int argc, char *argv[]) {
   GstElement *tracker = gst_element_factory_make("nvtracker", "tracker");
   GstElement *sgie_face =
       gst_element_factory_make("nvinfer", "secondary-vninference-engine");
+  GstElement *sgie_landmarks =
+      gst_element_factory_make("nvinfer", "landmarks-engine");
   GstElement *tiler = gst_element_factory_make("nvmultistreamtiler", "nvtiler");
   GstElement *nvosd = gst_element_factory_make("nvdsosd", "nv-onscreendisplay");
   GstElement *nvvidconv =
@@ -514,7 +566,7 @@ int main(int argc, char *argv[]) {
   }
 
   if (!pipeline || !streammux || !pgie_people || !tracker || !sgie_face ||
-      !tiler || !nvvidconv || !nvosd || !sink) {
+      !sgie_landmarks || !tiler || !nvvidconv || !nvosd || !sink) {
     g_printerr("One element could not be created. Exiting.\n");
     return -1;
   }
@@ -544,12 +596,15 @@ int main(int argc, char *argv[]) {
   g_object_set(G_OBJECT(pgie_people), "config-file-path",
                "config/pgie_yolov5.txt", NULL);
 
-  g_object_set(
-      G_OBJECT(tracker), "ll-lib-file",
-      "/opt/nvidia/deepstream/deepstream/lib/libnvds_nvmultiobjecttracker.so",
-      "ll-config-file", "config/tracker/config_tracker_NvDCF_perf.yml",
-      "tracker-width", 640, "tracker-height", 384, "gpu-id", 0,
-      "display-tracking-id", TRUE, NULL);
+  g_object_set(G_OBJECT(sgie_landmarks), "config-file-path",
+               "config/sgie_fpenet.txt", NULL);
+
+  g_object_set(G_OBJECT(tracker), "ll-lib-file",
+               "/opt/nvidia/deepstream/deepstream/lib/"
+               "libnvds_nvmultiobjecttracker.so",
+               "ll-config-file", "config/tracker/config_tracker_NvDCF_perf.yml",
+               "tracker-width", 640, "tracker-height", 384, "gpu-id", 0,
+               "display-tracking-id", TRUE, NULL);
 
   g_object_set(G_OBJECT(sgie_face), "config-file-path",
                "config/sgie_facenet.txt", NULL);
@@ -567,12 +622,14 @@ int main(int argc, char *argv[]) {
   gst_object_unref(bus);
 
   gst_bin_add_many(GST_BIN(pipeline), streammux, pgie_people, tracker,
-                   sgie_face, tiler, nvvidconv, nvosd, sink, NULL);
+                   sgie_face, sgie_landmarks, tiler, nvvidconv, nvosd, sink,
+                   NULL);
 
   /* nvdsosd must come after the tiler: placed before it (on the batch), it
    * drew one camera's objects on the other camera's frame */
-  if (!gst_element_link_many(streammux, pgie_people, tracker, sgie_face, tiler,
-                             nvvidconv, nvosd, sink, NULL)) {
+  if (!gst_element_link_many(streammux, pgie_people, tracker, sgie_face,
+                             sgie_landmarks, tiler, nvvidconv, nvosd, sink,
+                             NULL)) {
     g_printerr("Elements could not be linked. Exiting.\n");
     return -1;
   }
@@ -581,7 +638,7 @@ int main(int argc, char *argv[]) {
 
   g_print("Playing %u source(s)\n", num_sources);
   gst_element_set_state(pipeline, GST_STATE_PLAYING);
-  GstPad *inf_pad = gst_element_get_static_pad(sgie_face, "src");
+  GstPad *inf_pad = gst_element_get_static_pad(sgie_landmarks, "src");
   gst_pad_add_probe(inf_pad, GST_PAD_PROBE_TYPE_BUFFER,
                     pgie_src_pad_buffer_probe, NULL, NULL);
   gst_object_unref(inf_pad);
