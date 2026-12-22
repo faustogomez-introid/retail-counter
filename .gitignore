@@ -1,5 +1,6 @@
 # build artifacts
 *.o
+*.so
 retail-counter
 compile_commands.json
 
@@ -11,6 +12,7 @@ engines/
 *.swp
 .*.swp
 .clangd/
+.cache/
 
 # downloaded models (NVIDIA licence; fetch with the steps in docs/LEARNING_PLAN.md)
 models/

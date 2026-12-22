@@ -442,8 +442,8 @@ static void process_face(NvDsDisplayMeta **dm, NvDsFrameMeta *frame,
     return;
 
   for (guint k = 0; k < 80; k++) {
-    float fx = face->rect_params.left +
-               kp[2 * k] * face->rect_params.width / 80.0f;
+    float fx =
+        face->rect_params.left + kp[2 * k] * face->rect_params.width / 80.0f;
     float fy = face->rect_params.top +
                kp[2 * k + 1] * face->rect_params.height / 80.0f;
     NvOSD_CircleParams *c = next_circle(dm, frame, batch);
@@ -553,6 +553,9 @@ int main(int argc, char *argv[]) {
   struct cudaDeviceProp prop;
   cudaGetDeviceProperties(&prop, current_device);
 
+  /* where GStreamer finds our own plugin (relative to the repo root, where
+     the app is run); a GST_PLUGIN_PATH given on the command line wins */
+  g_setenv("GST_PLUGIN_PATH", "plugins/retailcv", FALSE);
   gst_init(&argc, &argv);
   GMainLoop *loop = g_main_loop_new(NULL, FALSE);
 
@@ -566,6 +569,10 @@ int main(int argc, char *argv[]) {
       gst_element_factory_make("nvinfer", "secondary-vninference-engine");
   GstElement *sgie_landmarks =
       gst_element_factory_make("nvinfer", "landmarks-engine");
+  GstCaps *caps = gst_caps_from_string("video/x-raw(memory:NVMM), format=RGBA");
+  GstElement *nvvidconvcaps =
+      gst_element_factory_make("nvvideoconvert", "nvvideo-converter-caps");
+  GstElement *retailcv = gst_element_factory_make("retailcv", "retailcv");
   GstElement *tiler = gst_element_factory_make("nvmultistreamtiler", "nvtiler");
   GstElement *nvosd = gst_element_factory_make("nvdsosd", "nv-onscreendisplay");
   GstElement *nvvidconv =
@@ -579,7 +586,8 @@ int main(int argc, char *argv[]) {
   }
 
   if (!pipeline || !streammux || !pgie_people || !tracker || !sgie_face ||
-      !sgie_landmarks || !tiler || !nvvidconv || !nvosd || !sink) {
+      !sgie_landmarks || !caps || !nvvidconvcaps || !retailcv || !tiler ||
+      !nvvidconv || !nvosd || !sink) {
     g_printerr("One element could not be created. Exiting.\n");
     return -1;
   }
@@ -622,6 +630,8 @@ int main(int argc, char *argv[]) {
   g_object_set(G_OBJECT(sgie_face), "config-file-path",
                "config/sgie_facenet.txt", NULL);
 
+  g_object_set(G_OBJECT(retailcv), "blur", TRUE, NULL);
+
   /* grid for up to 4 sources: 1 -> 1x1, 2 -> 1x2, 3-4 -> 2x2 */
   guint tiler_columns = (num_sources == 1) ? 1 : 2;
   guint tiler_rows = (num_sources + tiler_columns - 1) / tiler_columns;
@@ -635,14 +645,20 @@ int main(int argc, char *argv[]) {
   gst_object_unref(bus);
 
   gst_bin_add_many(GST_BIN(pipeline), streammux, pgie_people, tracker,
-                   sgie_face, sgie_landmarks, tiler, nvvidconv, nvosd, sink,
-                   NULL);
+                   sgie_face, sgie_landmarks, nvvidconvcaps, retailcv,
+                   tiler, nvvidconv, nvosd, sink, NULL);
 
   /* nvdsosd must come after the tiler: placed before it (on the batch), it
    * drew one camera's objects on the other camera's frame */
-  if (!gst_element_link_many(streammux, pgie_people, tracker, sgie_face,
-                             sgie_landmarks, tiler, nvvidconv, nvosd, sink,
-                             NULL)) {
+  /* retailcv needs RGBA: nvvidconvcaps converts, and the link to retailcv
+   * is restricted to RGBA in GPU memory by `caps` */
+  gboolean linked =
+      gst_element_link_many(streammux, pgie_people, tracker, sgie_face,
+                            sgie_landmarks, nvvidconvcaps, NULL) &&
+      gst_element_link_filtered(nvvidconvcaps, retailcv, caps) &&
+      gst_element_link_many(retailcv, tiler, nvvidconv, nvosd, sink, NULL);
+  gst_caps_unref(caps);
+  if (!linked) {
     g_printerr("Elements could not be linked. Exiting.\n");
     return -1;
   }
