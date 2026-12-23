@@ -21,16 +21,16 @@ the assigned task list.
 | 2 | Probe: count people per frame | `deepstream-test1` | done (people + faces, by `unique_component_id`) |
 | 3 | Tracker (`nvtracker`), then a secondary model | `deepstream-test2` | done (NvDCF_perf, 640×384, unique people) |
 | 4 | JPEG thumbnails of new people | `deepstream-image-meta-test` | done (§8; first-crop filter still open) |
-| 5 | Zones (ROIs) + custom metadata (time in zone) | `deepstream-user-metadata-test` | **in progress** (§11; closing steps in §11.4) |
+| 5 | Zones (ROIs) + custom metadata (time in zone) | `deepstream-user-metadata-test` | done (§11; closing steps §11.4 skipped) |
 | 6 | Multiple sources, `nvmultistreamtiler` | `deepstream-test3` | done (1–4 sources, tiled) |
 | 7 | RTSP input (simulated cameras), RTSP output / save to file in H.265 | `deepstream-test3` + test1–3 variants | simulated cameras, reading and event clips (§9) done; continuous recording (§7.4) later |
-| 8 | Graphviz pipeline graphs | `GST_DEBUG_DUMP_DOT_DIR` | next after stage 5 (§12) |
-| 9 | Raw tensor output + custom parsing | `deepstream-infer-tensor-meta-test` | then (§13, together with FacialLandmarks) |
+| 8 | Graphviz pipeline graphs | `GST_DEBUG_DUMP_DOT_DIR` | done (§12) |
+| 9 | Raw tensor output + custom parsing | `deepstream-infer-tensor-meta-test` | done (§13) |
 | 10 | PeopleNet → FaceDetect (§4, moved up) | "Programación de pipeline… PeopleNet->FaceDetect" | done |
-| 10b | **Two sources:** YoloV5 → Tracker → FaceDetect → FacialLandmarks (see below) | "Programación de pipeline con dos sources…" | YOLOv5 done (§10); FacialLandmarks in §13 |
-| 11 | OpenCV plugin, ONet (MTCNN) as secondary | `deepstream-opencv-test` | |
-| 12 | Pose estimation (ResNet18 / DenseNet) | `deepstream_pose_estimation` | |
-| 13 | Primary → secondary classifier on a fixed ROI | | |
+| 10b | **Two sources:** YoloV5 → Tracker → FaceDetect → FacialLandmarks (see below) | "Programación de pipeline con dos sources…" | done (YOLOv5 §10, FPENet §13) |
+| 11 | OpenCV plugin, ONet (MTCNN) as secondary | `deepstream-opencv-test` | plugin intro done (`plugins/retailcv`, Parts 1–6); ONet next (§15) |
+| 12 | Pose estimation (ResNet18 / DenseNet) | `deepstream_pose_estimation` | done (run, live window, outputs understood; repo in `~/code/deepstream_pose_estimation`) |
+| 13 | Primary → secondary classifier on a fixed ROI | "Generar Pipeline: Primario… Secundario… ROI estático" | next (§14: CarColor on cars in a drive-thru lane, cam 4) |
 
 ### Why this order
 
@@ -1580,7 +1580,7 @@ counts are in the same range as with PeopleNet.
 ---
 
 
-## 11. Stage 5 — Zones + custom metadata (time in zone) — **in progress**
+## 11. Stage 5 — Zones + custom metadata (time in zone) — **done**
 
 Goal: each camera has a zone (e.g. the checkout). For every tracked person
 the app knows **how long they have been inside it**, carries that number
@@ -1767,7 +1767,7 @@ What is left after `be331d0`:
 per enter and per leave, with zone name and seconds, read in probe B from
 your own meta; the exit summary prints per zone; memory is flat.
 
-## 12. Stage 8 — Graphviz pipeline graphs — next after stage 5
+## 12. Stage 8 — Graphviz pipeline graphs — **done**
 
 Goal: a picture of the real pipeline, every element and pad with its
 negotiated caps. Useful for debugging, and for showing the work.
@@ -1808,7 +1808,7 @@ Reference: https://embeddedartistry.com/blog/2018/02/22/generating-gstreamer-pip
 point at each element of the diagram in §11 and read the caps between
 `nvstreammux` and `nvinfer` (batch, NVMM memory, resolution).
 
-## 13. Stages 9 + 10b — Tensor meta and FacialLandmarks (FPENet)
+## 13. Stages 9 + 10b — Tensor meta and FacialLandmarks (FPENet) — **done**
 
 Goal: run a model `nvinfer` cannot parse by itself, read its raw output
 tensors in a probe, and turn them into results. The task list has two
@@ -1877,3 +1877,236 @@ Model: https://catalog.ngc.nvidia.com/orgs/nvidia/models/tlt_fpenet
 on both cameras, parsed by your probe from `NvDsInferTensorMeta`; you can
 explain what `network-type=100` and `output-tensor-meta` change; FPS
 measured. That closes stage 9 and the two-source pipeline item (10b).
+
+---
+
+## 14. Stage 13 — Primary → classifier on a fixed ROI: the drive-thru lane
+
+**List item:** *"Generar Pipeline: Primario(Yolo/PeopleNet/…) ->
+Secundario(Nvidia Color/…). El modelo secundario clasificador debe
+ejecutarse en un ROI estático predefinido."* (8 h)
+
+**Use case:** the store gets a 4th camera on its **parking / drive-thru
+lane** (`cam4` in the simulator). YOLOv5 (already the primary) now also
+finds **cars**, and NVIDIA's **CarColor** classifier (the "Nvidia Color"
+of the list; ships with DeepStream) runs **only on cars inside the
+drive-thru lane** of that camera. The app prints `[CAR]` events next to
+`[ZONE]` and `[PERSON]`. All of it goes in `retail-counter`.
+
+### 14.1 Concepts
+
+- **Normally** a secondary `nvinfer` crops every object itself (its only
+  filters are `operate-on-class-ids` and `input-object-min/max-*`). It has
+  no notion of "only inside this region".
+- **`nvdspreprocess`** is the DeepStream element for that. In **object
+  mode** (`process-on-frame=0`) it sits before the classifier, takes the
+  objects of one gie and class, keeps only those **inside the ROIs** you
+  list (`process-on-all-objects=0`), crops and scales them, builds the
+  input tensor and attaches it as metadata.
+- **"Inside" means "overlaps":** an object is taken if its box touches
+  the ROI rectangle at all (`gstnvdspreprocess.cpp`, the check after
+  `process_on_all_objects`). So a thin band across the lane is enough.
+  ROIs are rectangles only: for a polygon zone, use its bounding box.
+- The classifier `nvinfer` then runs with **`input-tensor-meta=TRUE`**:
+  it skips its own cropping and scaling and uses that tensor. Results
+  still land on each object as **classifier meta**, as with any classifier.
+- **ROIs per camera:** each `[group-N]` has `src-ids` and
+  `roi-params-src-<id>=left;top;width;height` (repeat the 4 numbers for
+  more rectangles), in **streammux coordinates** (1280×720, before the
+  tiler). A group with `src-ids=3` leaves cams 0–2 untouched.
+- **Limitation:** with `nvdspreprocess` the classifier needs
+  `classifier-async-mode=0`.
+- **Gie ids chain** (the usual source of "nothing happens"):
+  YOLO `gie-unique-id=1` → preprocess `operate-on-gie-id=1`,
+  `target-unique-ids=4` → classifier `gie-unique-id=4` (2 and 3 are
+  already facenet and FPENet).
+- **Class ids:** COCO (YOLO) car = **2**. The sample configs say 0,
+  because NVIDIA's resnet10 detector has car = 0.
+- **Cars will not be counted as people:** `is_tracked_person` and both
+  face models already filter on class 0. The tracker gives cars ids too,
+  which `[CAR]` events can use.
+
+Reference sample (read it, do not run it):
+`/opt/nvidia/deepstream/deepstream/sources/apps/sample_apps/deepstream-preprocess-test/`
+(`config_preprocess_sgie.txt` is the object-mode config).
+
+### 14.2 Steps
+
+1. **cam4, the parking camera** — **done**: the simulator serves
+   `rtsp://192.168.1.126:8554/cam4` (DeepStream's `sample_720p.mp4`, as
+   `videos/parking-lot.mp4`). Run the app with 4 URIs (`MAX_SOURCES` is
+   already 4; the tiler goes 2×2). Pick the "drive-thru lane": one lane
+   of the road, as a rectangle in 1280×720.
+2. **Model files you can write next to.** The engine is built next to the
+   model and `/opt` needs sudo, so copy the model:
+   ```bash
+   cp -r /opt/nvidia/deepstream/deepstream/samples/models/Secondary_CarColor models/carcolor
+   ```
+   (`models/` is gitignored.) Input layer `input_1`, 3×224×224, BGR,
+   mean file `mean.ppm`, output `predictions/Softmax`, 12 colours in
+   `labels.txt`.
+3. **YOLO keeps cars:** in `config/pgie_yolov5.txt`, take **2** out of
+   `filter-out-class-ids` (and update the comment above it). Same engine.
+   Run once: cars now get boxes on cam4, and the counts, zones and clips
+   on cams 1–3 behave as before.
+4. **`config/preprocess_driveway.txt`:** start from the sample's
+   `config_preprocess_sgie.txt`, then:
+   - `target-unique-ids=4`, `operate-on-gie-id=1`, `process-on-frame=0`
+   - `processing-width/height=224`, `network-input-shape=16;3;224;224`
+     (batch 16 = the classifier's `batch-size`)
+   - `network-color-format=1` (BGR), `tensor-name=input_1`
+   - `[user-configs]`: `pixel-normalization-factor=1`, `mean-file=` the
+     **absolute** path of `models/carcolor/mean.ppm`
+   - one `[group-0]`: `src-ids=3`, `operate-on-class-ids=2`,
+     `process-on-all-objects=0`, `roi-params-src-3=480;586;800;134` (the
+     bounding box of the "drive-thru lane" zone in `main.c`),
+     `input-object-min-width/height=64`
+5. **`config/sgie_carcolor.txt`:** start from
+   `/opt/nvidia/deepstream/deepstream/samples/configs/deepstream-app/config_infer_secondary_carcolor.txt`:
+   - model, mean, labels, calibration and engine paths → `../models/carcolor/`
+   - `gie-unique-id=4`, `operate-on-gie-id=1`, `operate-on-class-ids=2`
+   - `classifier-async-mode=0`, `batch-size=16`
+   - drop `input-object-min-*` (the preprocess filters now)
+6. **Into the pipeline** (`src/main.c`): two new elements after
+   `sgie_landmarks`:
+   ```
+   … → sgie_landmarks → nvdspreprocess(config-file) →
+       nvinfer(sgie_carcolor, input-tensor-meta=TRUE) → nvvidconvcaps → retailcv → tiler → …
+   ```
+   NULL check, `gst_bin_add_many`, the first `link_many`.
+7. **`[CAR]` events, in the reader probe:** for each object with
+   `class_id == 2` on the drive-thru camera, walk
+   `obj->classifier_meta_list` → `NvDsClassifierMeta` → `label_info_list`
+   → `NvDsLabelInfo` (`result_label`, `result_prob`). Print once per car
+   (a hash set of car ids, like `seen_people`):
+   `[CAR] cam 3: car 41 in drive-thru lane: red (0.83)`.
+   Remember the tiler: take the camera from what you know (the lane is on
+   cam 3), not from `frame_meta->source_id`.
+8. **Draw the lane** — **done**: zone 5 "drive-thru lane" on cam 3 in
+   `main.c`. Its enter/leave events stay people-only unless you widen
+   that check. If you move it, update `roi-params-src-3` too.
+9. **Observe:** cars outside the lane have no colour, cars inside get one.
+   Move the rectangle and check again. FPS with 4 cameras, before and
+   after adding the classifier.
+
+**If nothing is classified:** check the gie-id chain (1 → 4), class 2 vs
+0, `network-input-shape` batch = `batch-size`, `tensor-name=input_1`,
+`src-ids=3`, and run with `GST_DEBUG=nvdspreprocess:5`.
+
+**Done when:** on cam 4, only cars inside the drive-thru lane show a
+colour label (on screen and in `[CAR]` lines); cams 1–3 work as before;
+you can explain what `nvdspreprocess` does and why the classifier needs
+`input-tensor-meta`.
+
+---
+
+## 15. Stage 11 — ONet (MTCNN): nvinfer, OpenCV, then in the plugin
+
+**List item:** *"Implementación de ONet en plugin"* (40 h): read MTCNN;
+pipeline with **FaceDetect as the primary**; **ONet as a secondary**;
+**ONet with OpenCV**; **ONet inside the OpenCV plugin**, in that pipeline.
+Parts 1–6 of `plugins/retailcv/GUIDE.md` were the "OpenCV plugin
+(introduction)" item.
+
+### 15.1 Concepts
+
+- **MTCNN** is three networks in a row: **PNet** proposes face boxes over
+  an image pyramid, **RNet** refines them, **ONet** gives the final box,
+  a face score and **5 landmarks** (both eyes, nose, both mouth corners).
+  Here **FaceDetect replaces PNet + RNet**; ONet runs only on its faces.
+- **ONet input:** 3×48×48, **RGB**, each value `(x − 127.5) × 0.0078125`.
+- **ONet outputs** (layer names in the prototxt):
+  - `prob1`: 2 values, (not face, face): index 1 is the face score
+  - `conv6-2`: 4 box corrections, relative to the box width/height
+  - `conv6-3`: 10 values, **x1…x5 then y1…y5**, relative to the box:
+    `x = left + width·v[i]`, `y = top + height·v[i+5]`
+- **Two quirks** (from jkjung's code):
+  - **Transposed input.** The original models were trained in MATLAB, so
+    the crops must be **transposed** (H↔W) before they go in:
+    `cv2.transpose(cv2.resize(crop, (48, 48)))`. `nvinfer` cannot do that;
+    OpenCV can (one call).
+  - **Square crops.** MTCNN makes each box square before ONet
+    (`convert_to_1x1`). FaceDetect boxes are taller than wide.
+- **The `_relu` files** replace PReLU with ReLU + Scale + Eltwise layers,
+  an old TensorRT workaround. They are Caffe models: `nvinfer` reads them
+  with `model-file`/`proto-file` (like CarColor), OpenCV with
+  `cv::dnn::readNetFromCaffe`.
+
+### 15.2 Read (≈1 h)
+
+- Blog: <https://jkjung-avt.github.io/tensorrt-mtcnn/>
+- Code: `utils/mtcnn.py` in <https://github.com/jkjung-avt/tensorrt_demos>,
+  only `class TrtONet` (`detect`) and `generate_onet_outputs`.
+
+### 15.3 Get the model
+
+```bash
+mkdir -p models/onet && cd models/onet
+wget https://raw.githubusercontent.com/jkjung-avt/tensorrt_demos/master/mtcnn/det3_relu.prototxt
+wget https://raw.githubusercontent.com/jkjung-avt/tensorrt_demos/master/mtcnn/det3_relu.caffemodel
+```
+
+### 15.4 Pipeline with FaceDetect as the primary
+
+- `config/pgie_facenet.txt`: copy `sgie_facenet.txt` with
+  `process-mode=1`, `gie-unique-id=1`, no `operate-on-*`.
+- A small app `apps/face-onet/face_onet.c` (same skeleton as the ROI app):
+  `nvurisrcbin(cam3, the face video) → nvstreammux → nvinfer(facenet) →
+  nvvideoconvert → nvdsosd → nv3dsink`. Boxes on faces = this step done.
+
+### 15.5 ONet as an `nvinfer` secondary
+
+- `config/sgie_onet.txt`: `proto-file`/`model-file` (the two files),
+  `model-engine-file` in `models/onet/`, `force-implicit-batch-dim=1`,
+  `batch-size=16`, `network-mode=2`,
+  `net-scale-factor=0.0078125`, `offsets=127.5;127.5;127.5`,
+  `model-color-format=0` (RGB), `output-blob-names=prob1;conv6-2;conv6-3`,
+  `network-type=100`, `output-tensor-meta=1`, `process-mode=2`,
+  `operate-on-gie-id=1`, `operate-on-class-ids=0`, `gie-unique-id=2`.
+- Add it after facenet. Probe: the same pattern as your FPENet
+  `find_landmarks` (layers by name), then the formula from 15.1 for the 5
+  points; draw 5 circles; print the face score.
+- **Expect poor points**: `nvinfer` feeds the crop untransposed and
+  stretched, not the way ONet was trained. Note what you see; 15.6 is the
+  comparison.
+
+### 15.6 ONet with OpenCV, standalone
+
+A small C++ test, `tools/onet_test.cpp`, on one face crop saved as a JPEG:
+
+1. `cv::dnn::readNetFromCaffe(prototxt, caffemodel)`
+2. Make the crop square, `cvtColor` BGR→RGB, `resize` to 48×48, then
+   `cv::transpose`
+3. `cv::dnn::blobFromImage(img, 0.0078125, cv::Size(),
+   cv::Scalar(127.5, 127.5, 127.5), false, false)`
+4. `net.setInput(blob)`; `net.forward(outs, {"prob1", "conv6-2", "conv6-3"})`
+5. Print the score; draw the 5 points (15.1 formula) on the crop; `imwrite`.
+
+Build: `g++ onet_test.cpp -o onet_test $(pkg-config --cflags --libs opencv4)`.
+Then try **without** the transpose to see why it matters.
+
+### 15.7 ONet inside `retailcv` (GUIDE Part 7)
+
+- **Properties:** `onet` (boolean) and `onet-dir` (string: where the two
+  model files are). Passthrough only when neither `blur` nor `onet` is on.
+- **The network as a member:** the struct is C, `cv::dnn::Net` is C++, so
+  keep a pointer (`cv::dnn::Net *net`): `new` + `readNetFromCaffe` in
+  `start`, `delete` in `stop`. Fail `start` with `GST_ELEMENT_ERROR` if
+  the files are missing.
+- **`transform_ip`:** map the surface exactly as for blur. For each face
+  object (`gie-id`): ROI of the RGBA `cv::Mat` → `cvtColor` RGBA→RGB →
+  the 15.6 preprocessing → `forward` → 5 points in frame coordinates.
+- **Output:** start by drawing with `cv::circle` straight onto the pixels
+  (you already write pixels for blur). Optional later: attach the points
+  as display meta or user meta instead, so nvdsosd or a probe uses them.
+- **Pipeline:** 15.4's app with
+  `nvvideoconvert → capsfilter(RGBA, NVMM) → retailcv onet=true` before
+  nvdsosd, as in the main app.
+- **Measure:** milliseconds per face. OpenCV DNN on this Jetson most likely
+  runs on the **CPU** (OpenCV without CUDA), unlike nvinfer's TensorRT on
+  the GPU: that trade-off is part of the answer.
+
+**Done when:** the plugin draws 5 points on each face, in the right
+places, in the FaceDetect pipeline; you can compare the nvinfer (15.5)
+and OpenCV (15.7) results and explain the difference (transpose, square
+crops, CPU vs GPU).

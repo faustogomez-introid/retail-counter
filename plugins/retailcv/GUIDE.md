@@ -1008,45 +1008,390 @@ video untouched, and you have checked FPS with blurring on.
 
 ---
 
-## Next (to be written when you get there)
+## Part 7 — ONet in the plugin: a model the element owns
 
-### Part 7 — ONet with OpenCV DNN (`landmarks` property): a model in the plugin
+Goal: run MTCNN's **ONet** (OpenCV DNN, on the CPU) on every face from
+FaceDetect and draw its **5 landmarks** (eyes, nose, mouth corners) onto
+the frame. This is the task list's "Agregar modelo ONet al plugin de
+OpenCV", after the standalone test in `tools/ONET_TEST.md`.
 
-Goal: run ONet (the third stage of MTCNN) on every face crop with
-OpenCV, attach its results as metadata, and choose which landmarks are
-drawn with a new **enum** property:
+What is new compared with the blur:
 
-| `landmarks=` | draws |
-|---|---|
-| `fpenet` | the 80 FPENet points (today's behaviour, from the app) |
-| `onet` | the 5 ONet points (eyes, nose, mouth corners) |
-| `both` | both, in different colours: the comparison |
-| `none` | nothing |
+- **A resource the element owns while it runs:** the network is loaded in
+  `start` and freed in `stop` (not per frame, not at creation).
+- **A C++ object in a C struct**, behind a `gpointer`.
+- **OpenCV exceptions** (`try`/`catch`) turned into a GStreamer error.
+- **Inference on the CPU inside a GPU pipeline**, and what it costs.
 
-Steps:
+Tested on this Jetson with the face video (7.10): the dots land on the
+eyes, nose and mouth corners; ONet takes **about 4–5 ms per face** on the
+CPU; a wrong model folder stops the pipeline with
+`could not load ONet from "/nowhere"`.
 
-1. **ONet standalone first**, outside DeepStream: a small C++ program
-   that loads the Caffe model (`det3.prototxt` / `det3.caffemodel`) with
-   `cv::dnn::readNetFromCaffe`, runs one face image (48×48 input) and
-   prints its three outputs: face score, box correction, 5 landmarks.
-   This is the task list's "Ejecutar modelo ONet con OpenCV".
-2. **Enum property.** Register a `GType` for the four values
-   (`g_enum_register_static`), install it with `g_param_spec_enum`;
-   `gst-inspect` lists the names, `gst-launch ... landmarks=both` works.
-3. **Crops for the network.** For each face: `NvBufSurfTransform` the
-   face rectangle into a small CPU-readable RGBA buffer (allocated once
-   in `start`, freed in `stop`), convert to what ONet expects
-   (BGR, 48×48, its scaling), `blobFromImage`, `net.forward()`.
-4. **Results as metadata.** Your own user meta type (like the zone
-   meta: type id, copy and release functions) on each face object:
-   score + 5 points in frame coordinates. Optionally use the score to
-   flag or drop false faces: the one thing ONet adds that FPENet
-   doesn't.
-5. **Drawing** according to `landmarks`, in the plugin (display meta) or
-   in the app's probe reading your meta.
-6. **Measure:** time per face, OpenCV DNN on the CPU vs FPENet in
-   TensorRT on the GPU.
+---
 
-Done when: `landmarks=both` shows the 5 ONet points sitting on the
-matching FPENet points, and you can say how much slower the OpenCV path
-is, and why.
+## 7.1–7.3 Already in the code
+
+These three steps are in `gstretailcv.h` / `.cpp` already; read them so
+the rest makes sense.
+
+**7.1 `onet_blob`:** the preprocessing from `tools/onet_test.cpp`, with
+`COLOR_RGBA2RGB` (the plugin's frames are RGBA) and the transpose always
+on. Marked `G_GNUC_UNUSED` until 7.6 calls it.
+
+**7.2 Two properties:** `onet` (boolean) and `onet-dir` (string, default
+`models/onet`). A string property means the struct **owns its copy**:
+`set_property` does `g_free` of the old value then `g_value_dup_string`;
+`get_property` does `g_value_set_string` (the GValue copies); `init`
+does `g_strdup("models/onet")`; a new `finalize` frees it when the object
+is destroyed, then chains up. `update_passthrough()` keeps the element
+passthrough only while both `blur` and `onet` are off.
+
+**7.3 The network member:**
+
+```c
+gpointer net; /* cv::dnn::Net *, loaded in start, freed in stop */
+```
+
+`gpointer` and not `cv::dnn::Net *` because the header is C (inside
+`G_BEGIN_DECLS`, no OpenCV include). The `.cpp` casts it:
+`(cv::dnn::Net *)self->net`. `init` sets it to `NULL`.
+
+---
+
+## 7.4 Header: two counters for the timing
+
+```c
+  guint64 onet_faces;  /* faces run through ONet since the last print */
+  gint64 onet_us;      /* time spent in forward() for them, microseconds */
+```
+
+after `net`. `gint64` because `g_get_monotonic_time()` returns one.
+
+---
+
+## 7.5 `start` loads the network, `stop` frees it
+
+`GstBaseTransform` calls `start` when the element goes from READY to
+PAUSED (the pipeline is starting) and `stop` on the way back. That is the
+place for resources that live **as long as the element runs**: opened
+once, used by every buffer, released once.
+
+Replace `gst_retailcv_start` with:
+
+```c
+static gboolean gst_retailcv_start(GstBaseTransform *trans) {
+  GstRetailCv *self = GST_RETAILCV(trans);
+  self->count = 0;
+  self->onet_faces = 0;
+  self->onet_us = 0;
+
+  if (!self->onet)
+    return TRUE;
+
+  gchar *proto = g_build_filename(self->onet_dir, "det3_relu.prototxt", NULL);
+  gchar *model = g_build_filename(self->onet_dir, "det3_relu.caffemodel", NULL);
+  try {
+    cv::dnn::Net net = cv::dnn::readNetFromCaffe(proto, model);
+    if (!net.empty())
+      self->net = new cv::dnn::Net(net);
+  } catch (const cv::Exception &e) {
+    GST_ERROR_OBJECT(self, "OpenCV: %s", e.what());
+  }
+
+  if (!self->net)
+    GST_ELEMENT_ERROR(self, RESOURCE, NOT_FOUND,
+                      ("could not load ONet from \"%s\"", self->onet_dir),
+                      ("files: %s, %s", proto, model));
+  g_free(proto);
+  g_free(model);
+  return self->net != NULL;
+}
+```
+
+and add `stop` right after it:
+
+```c
+static gboolean gst_retailcv_stop(GstBaseTransform *trans) {
+  GstRetailCv *self = GST_RETAILCV(trans);
+  delete (cv::dnn::Net *)self->net;
+  self->net = NULL;
+  return TRUE;
+}
+```
+
+Line by line:
+
+- **`if (!self->onet) return TRUE;`**: no ONet, nothing to load; the
+  element still starts (for `blur`).
+- **`g_build_filename(dir, file, NULL)`**: joins path parts with the
+  right separator; returns a new string you `g_free`.
+- **`try { … } catch (const cv::Exception &e)`**: OpenCV reports errors by
+  **throwing** (a missing file, a broken prototxt). An exception that
+  escapes into GStreamer's C code would kill the program, so it is caught
+  here and logged. `e.what()` is OpenCV's message.
+- **`new cv::dnn::Net(net)`**: copies the handle onto the heap (the copy
+  shares the loaded network, like `cv::Mat`), so it outlives this
+  function. The local `net` goes away at the `}`; the heap one stays in
+  `self->net` until `stop`.
+- **`GST_ELEMENT_ERROR(self, RESOURCE, NOT_FOUND, (msg), (debug))`**: posts
+  an **error message on the bus**: your app's bus callback prints it and
+  stops. The first text is for users, the second for debugging.
+- **`return self->net != NULL;`**: `FALSE` from `start` makes the state
+  change fail: the pipeline refuses to start. Better than running and
+  drawing nothing.
+- **`stop`**: `delete` runs the `Net` destructor (frees the weights).
+  Casting back from `gpointer` is needed so C++ knows which destructor.
+  `delete NULL` is allowed and does nothing.
+
+Register `stop` like `start`: a forward declaration at the top
+(`static gboolean gst_retailcv_stop(GstBaseTransform *trans);`) and in
+`class_init`:
+
+```c
+  trans_class->stop = GST_DEBUG_FUNCPTR(gst_retailcv_stop);
+```
+
+---
+
+## 7.6 One map per frame: split `blur_frame`
+
+The blur and ONet both need the frame as a `cv::Mat`. Mapping and
+syncing twice would be wasteful, so split `blur_frame` into **the effect**
+and **the mapping**.
+
+**a) `blur_frame` becomes `blur_objects`:** it gets the `cv::Mat` instead
+of the surface. Keep only the object loop; the map/sync/Mat lines and
+the sync/unmap at the end move to 7.6 c:
+
+```c
+static void blur_objects(GstRetailCv *self, cv::Mat &image,
+                         NvDsFrameMeta *frame) {
+  cv::Rect bounds(0, 0, image.cols, image.rows);
+
+  for (NvDsMetaList *l_obj = frame->obj_meta_list; l_obj != NULL;
+       l_obj = l_obj->next) {
+    /* … unchanged: skip other gie ids, box &= bounds, GaussianBlur … */
+  }
+}
+```
+
+`cv::Mat &image` is a reference: the function works on the caller's
+Mat (and so on the frame's pixels).
+
+**b) ONet on each face**, after `blur_objects`:
+
+```c
+/* the square around the box's centre (ONet expects square faces),
+ * clipped to the image */
+static cv::Rect square_box(const NvOSD_RectParams *r, const cv::Rect &bounds) {
+  int side = (int)MAX(r->width, r->height);
+  int cx = (int)(r->left + r->width / 2);
+  int cy = (int)(r->top + r->height / 2);
+  return cv::Rect(cx - side / 2, cy - side / 2, side, side) & bounds;
+}
+
+static void draw_landmarks(GstRetailCv *self, cv::Mat &image,
+                           NvDsFrameMeta *frame) {
+  cv::dnn::Net *net = (cv::dnn::Net *)self->net;
+  cv::Rect bounds(0, 0, image.cols, image.rows);
+  static const std::vector<cv::String> names = {"prob1", "conv6-2", "conv6-3"};
+
+  for (NvDsMetaList *l_obj = frame->obj_meta_list; l_obj != NULL;
+       l_obj = l_obj->next) {
+    NvDsObjectMeta *obj = (NvDsObjectMeta *)l_obj->data;
+    if (obj->unique_component_id != (gint)self->gie_id)
+      continue;
+
+    cv::Rect box = square_box(&obj->rect_params, bounds);
+    if (box.width < 12 || box.height < 12)
+      continue;
+
+    gint64 t0 = g_get_monotonic_time();
+    net->setInput(onet_blob(image(box)));
+    std::vector<cv::Mat> outs;
+    net->forward(outs, names);
+    self->onet_us += g_get_monotonic_time() - t0;
+    self->onet_faces++;
+
+    const float *prob = outs[0].ptr<float>();
+    const float *marks = outs[2].ptr<float>();
+    if (prob[1] < 0.5f) /* ONet does not think this is a face */
+      continue;
+
+    for (int i = 0; i < 5; i++) {
+      cv::Point p(box.x + marks[i] * box.width,
+                  box.y + marks[i + 5] * box.height);
+      /* the image is RGBA, so the colour is (R, G, B, A): green */
+      cv::circle(image, p, 3, cv::Scalar(0, 255, 0, 255), -1);
+    }
+  }
+}
+```
+
+- **`square_box`**: FaceDetect's boxes are taller than wide; ONet was
+  trained on squares (MTCNN makes every box square before ONet). The
+  square has the box's centre and its longer side. `& bounds` clips it
+  to the image (a face at the edge gives a smaller, non-square box;
+  ONet copes). `MAX` is GLib's macro.
+- **`static const std::vector<…> names`**: `static` inside a function =
+  built once, on the first call, then reused.
+- **`net->` instead of `net.`**: `net` is a pointer now.
+- **`image(box)`**: a ROI, no copy; `onet_blob` reads it and makes its own
+  small copies (`cvtColor`, `resize`), so the frame is not touched.
+- **The timing**: `g_get_monotonic_time()` (microseconds, never jumps
+  backwards like the wall clock) around `setInput` + `forward` only.
+- **`prob[1] < 0.5f`**: here ONet adds something FPENet cannot: a second
+  opinion. A face box ONet rejects gets no dots.
+- **Points in frame coordinates**: the same as the bonus in
+  `ONET_TEST.md`: box corner + fraction × box size.
+- **`cv::Scalar(0, 255, 0, 255)`**: the Scalar follows the **Mat's
+  channel order**. The test drew on a BGR image, so red was
+  `(0, 0, 255)`; this frame is RGBA, so this is green, opaque.
+
+**c) `process_frame`: map once, run the effects, unmap**, after
+`draw_landmarks`. The body is the old `blur_frame`'s first and last lines
+around two calls:
+
+```c
+/* one frame of the batch: map it once, run the effects, unmap */
+static void process_frame(GstRetailCv *self, NvBufSurface *surface,
+                          NvDsFrameMeta *frame) {
+  guint idx = frame->batch_id;
+  NvBufSurfaceParams *params = &surface->surfaceList[idx];
+
+  if (NvBufSurfaceMap(surface, idx, 0, NVBUF_MAP_READ_WRITE) != 0) {
+    GST_WARNING_OBJECT(self, "NvBufSurfaceMap failed");
+    return;
+  }
+  NvBufSurfaceSyncForCpu(surface, idx, 0);
+
+  cv::Mat image(params->height, params->width, CV_8UC4,
+                params->mappedAddr.addr[0], params->pitch);
+
+  /* landmarks first: ONet must see the face before it is blurred */
+  if (self->onet && self->net)
+    draw_landmarks(self, image, frame);
+  if (self->blur)
+    blur_objects(self, image, frame);
+
+  NvBufSurfaceSyncForDevice(surface, idx, 0);
+  NvBufSurfaceUnMap(surface, idx, 0);
+}
+```
+
+Now remove `G_GNUC_UNUSED` from `onet_blob` (and that part of its
+comment): `draw_landmarks` uses it.
+
+---
+
+## 7.7 `transform_ip`: map when any effect is on
+
+Three small changes:
+
+1. Map the buffer when **either** effect is on:
+   ```c
+     if (self->blur || self->onet) {
+   ```
+2. In the frame loop, call the new function:
+   ```c
+       if (surface && frame->obj_meta_list != NULL)
+         process_frame(self, surface, frame);
+   ```
+3. Print the ONet timing with the buffer count (replace the two lines
+   after `self->count++;`):
+   ```c
+     self->count++;
+     if (!self->silent && self->count % 100 == 0) {
+       g_print("retailcv: %" G_GUINT64_FORMAT " buffers\n", self->count);
+       if (self->onet_faces > 0) {
+         g_print("retailcv: ONet %.2f ms per face (%" G_GUINT64_FORMAT " faces)\n",
+                 self->onet_us / 1000.0 / self->onet_faces, self->onet_faces);
+         self->onet_faces = 0;
+         self->onet_us = 0;
+       }
+     }
+   ```
+   The counters are reset after each print, so each line is the average
+   of the last 100 buffers.
+
+---
+
+## 7.8 Includes and build
+
+`#include <opencv2/dnn.hpp>` is already there (7.1). The Makefile needs
+nothing new: `pkg-config --libs opencv4` already links `opencv_dnn`.
+
+```bash
+make
+GST_PLUGIN_PATH=. gst-inspect-1.0 retailcv | grep -A2 onet
+```
+
+---
+
+## 7.9 Check the error path first
+
+A wrong folder must stop the pipeline with a clear message:
+
+```bash
+GST_PLUGIN_PATH=. gst-launch-1.0 -q uridecodebin uri=file://$HOME/code/retail-counter/media/sample-videos/face-demographics-walking-and-pause.mp4 ! m.sink_0 nvstreammux name=m batch-size=1 width=1280 height=720 ! nvvideoconvert ! "video/x-raw(memory:NVMM),format=RGBA" ! retailcv onet=true onet-dir=/nowhere ! fakesink
+```
+
+Expected: `ERROR: from element …/GstRetailCv:retailcv0: could not load
+ONet from "/nowhere"` and the pipeline does not start.
+
+---
+
+## 7.10 Test outside the app, with real faces
+
+The same test as 6.10, with `onet=true` instead of `blur=true` (the
+model folder as an absolute path, because this runs from the plugin
+folder):
+
+```bash
+mkdir -p /tmp/onet && rm -f /tmp/onet/*.jpg
+R=$HOME/code/retail-counter
+GST_PLUGIN_PATH=. gst-launch-1.0 -e -q uridecodebin uri=file://$R/media/sample-videos/face-demographics-walking-and-pause.mp4 ! m.sink_0 nvstreammux name=m batch-size=1 width=1280 height=720 ! nvinfer config-file-path=$R/config/sgie_facenet.txt process-mode=1 ! nvvideoconvert ! "video/x-raw(memory:NVMM),format=RGBA" ! retailcv onet=true onet-dir=$R/models/onet ! nvdsosd ! nvvideoconvert ! "video/x-raw,format=I420" ! jpegenc ! multifilesink location=/tmp/onet/f_%05d.jpg max-files=200
+```
+
+Tested output (it ends with the EOS line):
+
+```
+retailcv: 800 buffers
+retailcv: ONet 4.76 ms per face (200 faces)
+…
+retailcv: EOS after 1091 buffers
+```
+
+`max-files=200` keeps the last 200 frames; `/tmp/onet/f_01000.jpg` shows
+the woman's face with 5 green dots on the eyes, nose tip and mouth
+corners.
+
+---
+
+## 7.11 In the app
+
+In `src/main.c`, where you set `retailcv`'s properties:
+
+```c
+g_object_set(G_OBJECT(retailcv), "blur", FALSE, "onet", TRUE,
+             "onet-dir", "models/onet", NULL);
+```
+
+`gie-id` already defaults to 2 (FaceDetect). `models/onet` is relative to
+where the app runs: the repo root, like the `config/` paths. Rebuild the
+app and run it with the cameras.
+
+**What to look at:**
+
+- On cam3: ONet's 5 green dots next to FPENet's 80 red points, on the same
+  faces: two landmark models, compared live.
+- The `ONet … ms per face` lines, and the app's FPS with `onet` on and
+  off. About 5 ms per face on the CPU, per frame, per face: with several
+  faces on several cameras that adds up fast. FPENet runs in TensorRT on
+  the GPU for many faces in one batch. That is the measured answer to
+  "why `nvinfer` when OpenCV can run models too".
+
+**Done with Part 7 when** the dots sit on the right places on every face,
+a wrong `onet-dir` stops the app with a clear error, and you can explain
+where the network is created and destroyed, and what it costs per face.

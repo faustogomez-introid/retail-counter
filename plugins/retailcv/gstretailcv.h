@@ -23,6 +23,14 @@ typedef struct _GstRetailCv {
   gboolean blur;
   guint gie_id;
   guint64 count;
+
+  /* ONet facial landmarks */
+  gboolean onet;
+  gchar *onet_dir;   /* folder with det3_relu.prototxt + .caffemodel */
+  gpointer net;      /* cv::dnn::Net *, loaded in start, freed in stop; a
+                        plain pointer because this header is C (no OpenCV) */
+  guint64 onet_faces;
+  gint64 onet_us;
 } GstRetailCv;
 
 typedef struct _GstRetailCvClass { 

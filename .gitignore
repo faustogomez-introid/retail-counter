@@ -28,3 +28,7 @@ thumbs/
 
 # event clips written by the app (Smart Record)
 clips/
+
+# ONet standalone test (tools/): binary and result images
+tools/onet_test
+tools/face_onet*.jpg

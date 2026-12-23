@@ -35,6 +35,12 @@
 #define CLIP_BEFORE_S 5
 #define CLIP_AFTER_S 10
 
+/* which face landmarks run (only one at a time): FPENet (80 points, nvinfer
+ * on the GPU, drawn by the probe) or ONet (5 points, OpenCV on the CPU,
+ * drawn by the retailcv plugin). Chosen with LANDMARKS=fpenet|onet. */
+typedef enum { LANDMARKS_FPENET, LANDMARKS_ONET } LandmarkModel;
+static LandmarkModel landmark_model = LANDMARKS_FPENET;
+
 typedef struct {
   guint id;
   guint source_id;
@@ -63,7 +69,15 @@ static Zone zones[] = {
      .source_id = 1,
      .name = "right aisle",
      .num_points = 4,
-     .pts = {{600, 100}, {670, 719}, {1100, 719}, {750, 100}}}};
+     .pts = {{600, 100}, {670, 719}, {1100, 719}, {750, 100}}},
+    /* cam4: the classifier ROI. nvdspreprocess only takes rectangles, so
+     * roi-params-src-3 in the preprocess config is this zone's bounding box:
+     * left;top;width;height = 480;586;800;134 */
+    {.id = 5,
+     .source_id = 3,
+     .name = "drive-thru lane",
+     .num_points = 4,
+     .pts = {{480, 586}, {1279, 586}, {1279, 719}, {540, 719}}}};
 
 static const guint num_zones = G_N_ELEMENTS(zones);
 
@@ -455,6 +469,20 @@ static void process_face(NvDsDisplayMeta **dm, NvDsFrameMeta *frame,
   }
 }
 
+static void process_car(NvDsObjectMeta *obj) {
+  for (NvDsMetaList *l_cls = obj->classifier_meta_list; l_cls != NULL;
+       l_cls = l_cls->next) {
+    NvDsClassifierMeta *cls_meta = (NvDsClassifierMeta *)l_cls->data;
+    if (cls_meta->unique_component_id != 4)
+      continue;
+    NvDsLabelInfo *info = (NvDsLabelInfo *)cls_meta->label_info_list->data;
+    g_free(obj->text_params.display_text);
+    obj->text_params.x_offset = obj->rect_params.width;
+    obj->text_params.display_text = g_strdup_printf("%s", info->result_label);
+    obj->rect_params.border_color = (NvOSD_ColorParams){1.0, 0.0, 0.0, 1.0};
+  }
+}
+
 static GstPadProbeReturn
 pgie_src_pad_buffer_probe(GstPad *pad, GstPadProbeInfo *info, gpointer data) {
   GstBuffer *buf = (GstBuffer *)info->data;
@@ -472,8 +500,11 @@ pgie_src_pad_buffer_probe(GstPad *pad, GstPadProbeInfo *info, gpointer data) {
       NvDsObjectMeta *obj = (NvDsObjectMeta *)l_obj->data;
       if (is_tracked_person(obj)) {
         process_person(&display_meta, frame_meta, batch_meta, obj);
-      } else if (obj->unique_component_id == 2) {
+      } else if (obj->unique_component_id == 2 &&
+                 landmark_model == LANDMARKS_FPENET) {
         process_face(&display_meta, frame_meta, batch_meta, obj);
+      } else if (obj->class_id == 2 && obj->unique_component_id == 1) {
+        process_car(obj);
       }
     }
 
@@ -548,6 +579,14 @@ int main(int argc, char *argv[]) {
         g_hash_table_new_full(g_int64_hash, g_int64_equal, g_free, g_free);
   g_print("Muxer resolution: %dx%d\n", MUXER_WIDTH, MUXER_HEIGHT);
 
+  const gchar *lm = g_getenv("LANDMARKS");
+  if (lm && g_strcmp0(lm, "onet") == 0)
+    landmark_model = LANDMARKS_ONET;
+  else if (lm && g_strcmp0(lm, "fpenet") != 0)
+    g_printerr("LANDMARKS=%s unknown (fpenet or onet), using fpenet\n", lm);
+  g_print("Landmarks: %s\n",
+          landmark_model == LANDMARKS_ONET ? "ONet (plugin)" : "FPENet");
+
   int current_device = -1;
   cudaGetDevice(&current_device);
   struct cudaDeviceProp prop;
@@ -567,12 +606,18 @@ int main(int argc, char *argv[]) {
   GstElement *tracker = gst_element_factory_make("nvtracker", "tracker");
   GstElement *sgie_face =
       gst_element_factory_make("nvinfer", "secondary-vninference-engine");
+  /* FPENet only exists in the pipeline when it is the landmark model */
   GstElement *sgie_landmarks =
-      gst_element_factory_make("nvinfer", "landmarks-engine");
+      landmark_model == LANDMARKS_FPENET
+          ? gst_element_factory_make("nvinfer", "landmarks-engine")
+          : NULL;
+  GstElement *car_color = gst_element_factory_make("nvinfer", "car-color");
   GstCaps *caps = gst_caps_from_string("video/x-raw(memory:NVMM), format=RGBA");
   GstElement *nvvidconvcaps =
       gst_element_factory_make("nvvideoconvert", "nvvideo-converter-caps");
   GstElement *retailcv = gst_element_factory_make("retailcv", "retailcv");
+  GstElement *preprocess =
+      gst_element_factory_make("nvdspreprocess", "preprocess");
   GstElement *tiler = gst_element_factory_make("nvmultistreamtiler", "nvtiler");
   GstElement *nvosd = gst_element_factory_make("nvdsosd", "nv-onscreendisplay");
   GstElement *nvvidconv =
@@ -586,8 +631,8 @@ int main(int argc, char *argv[]) {
   }
 
   if (!pipeline || !streammux || !pgie_people || !tracker || !sgie_face ||
-      !sgie_landmarks || !caps || !nvvidconvcaps || !retailcv || !tiler ||
-      !nvvidconv || !nvosd || !sink) {
+      (landmark_model == LANDMARKS_FPENET && !sgie_landmarks) || !caps || !nvvidconvcaps || !car_color || !retailcv ||
+      !tiler || !nvvidconv || !nvosd || !sink || !preprocess) {
     g_printerr("One element could not be created. Exiting.\n");
     return -1;
   }
@@ -617,8 +662,9 @@ int main(int argc, char *argv[]) {
   g_object_set(G_OBJECT(pgie_people), "config-file-path",
                "config/pgie_yolov5.txt", NULL);
 
-  g_object_set(G_OBJECT(sgie_landmarks), "config-file-path",
-               "config/sgie_fpenet.txt", NULL);
+  if (sgie_landmarks)
+    g_object_set(G_OBJECT(sgie_landmarks), "config-file-path",
+                 "config/sgie_fpenet.txt", NULL);
 
   g_object_set(G_OBJECT(tracker), "ll-lib-file",
                "/opt/nvidia/deepstream/deepstream/lib/"
@@ -630,7 +676,12 @@ int main(int argc, char *argv[]) {
   g_object_set(G_OBJECT(sgie_face), "config-file-path",
                "config/sgie_facenet.txt", NULL);
 
-  g_object_set(G_OBJECT(retailcv), "blur", TRUE, NULL);
+  g_object_set(G_OBJECT(retailcv), "blur", FALSE, "onet",
+               landmark_model == LANDMARKS_ONET, "onet-dir", "models/onet",
+               NULL);
+
+  g_object_set(car_color, "config-file-path", "config/sgie_carcolor.txt",
+               "input-tensor-meta", TRUE, NULL);
 
   /* grid for up to 4 sources: 1 -> 1x1, 2 -> 1x2, 3-4 -> 2x2 */
   guint tiler_columns = (num_sources == 1) ? 1 : 2;
@@ -640,21 +691,30 @@ int main(int argc, char *argv[]) {
 
   g_object_set(G_OBJECT(sink), "sync", FALSE, NULL);
 
+  g_object_set(preprocess, "config-file", "config/preprocess_driveway.txt",
+               NULL);
+
   GstBus *bus = gst_pipeline_get_bus(GST_PIPELINE(pipeline));
   guint bus_watch_id = gst_bus_add_watch(bus, bus_call, loop);
   gst_object_unref(bus);
 
   gst_bin_add_many(GST_BIN(pipeline), streammux, pgie_people, tracker,
-                   sgie_face, sgie_landmarks, nvvidconvcaps, retailcv,
-                   tiler, nvvidconv, nvosd, sink, NULL);
+                   sgie_face, nvvidconvcaps, retailcv, tiler, nvvidconv, nvosd,
+                   car_color, preprocess, sink, NULL);
+  if (sgie_landmarks)
+    gst_bin_add(GST_BIN(pipeline), sgie_landmarks);
 
   /* nvdsosd must come after the tiler: placed before it (on the batch), it
    * drew one camera's objects on the other camera's frame */
   /* retailcv needs RGBA: nvvidconvcaps converts, and the link to retailcv
    * is restricted to RGBA in GPU memory by `caps` */
+  /* sgie_face -> [sgie_landmarks ->] preprocess: FPENet only if chosen */
   gboolean linked =
-      gst_element_link_many(streammux, pgie_people, tracker, sgie_face,
-                            sgie_landmarks, nvvidconvcaps, NULL) &&
+      gst_element_link_many(streammux, pgie_people, tracker, sgie_face, NULL) &&
+      (sgie_landmarks
+           ? gst_element_link_many(sgie_face, sgie_landmarks, preprocess, NULL)
+           : gst_element_link(sgie_face, preprocess)) &&
+      gst_element_link_many(preprocess, car_color, nvvidconvcaps, NULL) &&
       gst_element_link_filtered(nvvidconvcaps, retailcv, caps) &&
       gst_element_link_many(retailcv, tiler, nvvidconv, nvosd, sink, NULL);
   gst_caps_unref(caps);
@@ -667,7 +727,7 @@ int main(int argc, char *argv[]) {
 
   g_print("Playing %u source(s)\n", num_sources);
   gst_element_set_state(pipeline, GST_STATE_PLAYING);
-  GstPad *inf_pad = gst_element_get_static_pad(sgie_landmarks, "src");
+  GstPad *inf_pad = gst_element_get_static_pad(car_color, "src");
   gst_pad_add_probe(inf_pad, GST_PAD_PROBE_TYPE_BUFFER,
                     pgie_src_pad_buffer_probe, NULL, NULL);
   gst_object_unref(inf_pad);
